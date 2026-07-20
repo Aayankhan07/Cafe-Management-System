@@ -604,7 +604,7 @@ orderRouter.post('/:id/coupons', authenticate, async (req: AuthenticatedRequest,
     // Parse coupon rules to see value and type
     let couponRules: any = {};
     try {
-      couponRules = typeof coupon.rules_json === 'string' ? JSON.parse(coupon.rules_json) : coupon.rules_json;
+      couponRules = typeof coupon.rules === 'string' ? JSON.parse(coupon.rules) : coupon.rules;
     } catch {}
 
     const discountType = couponRules.type || 'percentage'; // "percentage" | "amount" | "comp"
