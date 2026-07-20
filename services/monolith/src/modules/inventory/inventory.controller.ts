@@ -154,7 +154,10 @@ eventBus.subscribe('order.item.status_changed', async (payload: {
 
 // 1. List Ingredients and Stocks (Deductions derived on read)
 inventoryRouter.get('/ingredients', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const branchId = req.staff!.branch_id;
+  let branchId = req.staff!.branch_id;
+  if (req.staff!.role === 'admin' && req.query.branchId) {
+    branchId = req.query.branchId as string;
+  }
 
   try {
     const ingredients = await prisma.ingredient.findMany({
@@ -202,7 +205,7 @@ inventoryRouter.post('/adjust', authenticate, requirePermission('inventory:adjus
       where: { id: ingredient_id },
     });
 
-    if (!ingredient || ingredient.branch_id !== staff.branch_id) {
+    if (!ingredient || (staff.role !== 'admin' && ingredient.branch_id !== staff.branch_id)) {
       return res.status(404).json({
         error: { code: 'INGREDIENT_NOT_FOUND', message: 'Ingredient not found at this branch.' },
       });
@@ -220,7 +223,7 @@ inventoryRouter.post('/adjust', authenticate, requirePermission('inventory:adjus
     // Create stock movement ledger entry
     const movement = await prisma.stockMovement.create({
       data: {
-        branch_id: staff.branch_id,
+        branch_id: ingredient.branch_id,
         ingredient_id,
         delta_qty: finalDelta,
         reason,
@@ -260,7 +263,10 @@ inventoryRouter.post('/adjust', authenticate, requirePermission('inventory:adjus
 
 // 3. List Stock Movements ledger (Paginated)
 inventoryRouter.get('/movements', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const branchId = req.staff!.branch_id;
+  let branchId = req.staff!.branch_id;
+  if (req.staff!.role === 'admin' && req.query.branchId) {
+    branchId = req.query.branchId as string;
+  }
   const limit = parseInt(req.query.limit as string) || 10;
   const cursor = req.query.cursor as string;
 
@@ -284,6 +290,62 @@ inventoryRouter.get('/movements', authenticate, async (req: AuthenticatedRequest
     console.error('List movements error:', err);
     res.status(500).json({
       error: { code: 'INTERNAL_ERROR', message: 'Failed to list stock movements.' },
+    });
+  }
+});
+
+// 4. Create New Ingredient
+inventoryRouter.post('/ingredients', authenticate, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  const staff = req.staff!;
+  const { name, unit, reorder_point, reorder_qty } = req.body;
+  let targetBranchId = staff.branch_id;
+  if (staff.role === 'admin' && req.body.branch_id) {
+    targetBranchId = req.body.branch_id;
+  }
+
+  if (!name || !unit || reorder_point === undefined || reorder_qty === undefined) {
+    return res.status(400).json({
+      error: { code: 'BAD_REQUEST', message: 'name, unit, reorder_point, and reorder_qty are required.' },
+    });
+  }
+
+  try {
+    const existing = await prisma.ingredient.findFirst({
+      where: {
+        name,
+        branch_id: targetBranchId,
+      },
+    });
+
+    if (existing) {
+      return res.status(400).json({
+        error: { code: 'INGREDIENT_EXISTS', message: 'An ingredient with this name already exists at this branch.' },
+      });
+    }
+
+    const ingredient = await prisma.ingredient.create({
+      data: {
+        branch_id: targetBranchId,
+        name,
+        unit,
+        reorder_point: parseFloat(reorder_point),
+        reorder_qty: parseFloat(reorder_qty),
+      },
+    });
+
+    await writeAuditLog({
+      actorId: staff.id,
+      action: 'inventory.ingredient.create',
+      entityType: 'Ingredient',
+      entityId: ingredient.id,
+      after: ingredient,
+    });
+
+    res.json({ ingredient });
+  } catch (err) {
+    console.error('Create ingredient error:', err);
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Failed to create ingredient.' },
     });
   }
 });
