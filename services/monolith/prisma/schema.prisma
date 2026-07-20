@@ -1,0 +1,378 @@
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Company {
+  id               String         @id @default(uuid())
+  name             String
+  default_currency String         @default("USD")
+  created_at       DateTime       @default(now())
+  regions          Region[]
+  branches         Branch[]
+  menu_categories  MenuCategory[]
+  menu_items       MenuItem[]
+  customers        Customer[]
+}
+
+model Region {
+  id                        String   @id @default(uuid())
+  company_id                String
+  company                   Company  @relation(fields: [company_id], references: [id])
+  name                      String
+  tax_jurisdiction_default String   @default("0.10") // 10% default tax rate as decimal string
+  branches                  Branch[]
+}
+
+model Branch {
+  id                      String                   @id @default(uuid())
+  company_id              String
+  company                 Company                  @relation(fields: [company_id], references: [id])
+  region_id               String
+  region                  Region                   @relation(fields: [region_id], references: [id])
+  name                    String
+  address                 String
+  timezone                String                   @default("UTC")
+  currency                String                   @default("USD")
+  locale                  String                   @default("en-US")
+  terminals               Terminal[]
+  staff                   Staff[]
+  ingredients             Ingredient[]
+  stock_movements         StockMovement[]
+  suppliers               Supplier[]
+  purchase_orders         PurchaseOrder[]
+  tables                  Table[]
+  reservations            Reservation[]
+  orders                  Order[]
+  menu_item_overrides     MenuItemBranchOverride[]
+}
+
+model Terminal {
+  id           String         @id @default(uuid())
+  branch_id    String
+  branch       Branch         @relation(fields: [branch_id], references: [id])
+  name         String
+  type         String         // "pos" | "kds" | "kiosk"
+  last_seen_at DateTime       @default(now())
+  shifts       Shift[]
+  till_sessions TillSession[]
+  orders       Order[]
+}
+
+model Staff {
+  id                String       @id @default(uuid())
+  branch_id         String
+  branch            Branch       @relation(fields: [branch_id], references: [id])
+  name              String
+  role              String       // "cashier" | "barista" | "kitchen" | "supervisor" | "manager" | "admin" | "auditor"
+  pin_hash          String
+  email             String?      @unique
+  password_hash     String?
+  employment_status String       // "active" | "inactive" | "suspended"
+  hired_at          DateTime     @default(now())
+  shifts            Shift[]
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  permissions String   // JSON string of permissions array (e.g. '["order:create", "order:void"]')
+}
+
+model Shift {
+  id              String       @id @default(uuid())
+  staff_id        String
+  staff           Staff        @relation(fields: [staff_id], references: [id])
+  terminal_id     String
+  terminal        Terminal     @relation(fields: [terminal_id], references: [id])
+  clock_in_at     DateTime     @default(now())
+  clock_out_at    DateTime?
+  till_session_id String?
+  till_session    TillSession? @relation(fields: [till_session_id], references: [id])
+}
+
+model TillSession {
+  id                   String    @id @default(uuid())
+  terminal_id          String
+  terminal             Terminal  @relation(fields: [terminal_id], references: [id])
+  opened_by            String    // staff_id
+  opening_float_minor  Int
+  closing_count_minor  Int?
+  expected_minor       Int?
+  variance_minor       Int?
+  opened_at            DateTime  @default(now())
+  closed_at            DateTime?
+  shifts               Shift[]
+}
+
+model MenuCategory {
+  id         String     @id @default(uuid())
+  company_id String
+  company    Company    @relation(fields: [company_id], references: [id])
+  name       String
+  sort_order Int        @default(0)
+  items      MenuItem[]
+}
+
+model MenuItem {
+  id              String                   @id @default(uuid())
+  company_id      String
+  company         Company                  @relation(fields: [company_id], references: [id])
+  category_id     String
+  category        MenuCategory             @relation(fields: [category_id], references: [id])
+  name            String
+  base_price_minor Int
+  tax_class_id    String                   @default("default")
+  is_active       Boolean                  @default(true)
+  recipe_version  Int                      @default(1)
+  station         String                   @default("kitchen") // "kitchen" | "bar" | "espresso"
+  branch_overrides MenuItemBranchOverride[]
+  modifiers       Modifier[]
+  recipes         Recipe[]
+  order_items     OrderItem[]
+}
+
+model MenuItemBranchOverride {
+  id                    String   @id @default(uuid())
+  menu_item_id          String
+  menu_item             MenuItem @relation(fields: [menu_item_id], references: [id])
+  branch_id             String
+  branch                Branch   @relation(fields: [branch_id], references: [id])
+  price_override_minor  Int?
+  is_86d                Boolean  @default(false) // 86d means out of stock/unavailable
+  is_available          Boolean  @default(true)
+
+  @@unique([menu_item_id, branch_id])
+}
+
+model Modifier {
+  id                String        @id @default(uuid())
+  menu_item_id      String
+  menu_item         MenuItem      @relation(fields: [menu_item_id], references: [id])
+  name              String
+  price_delta_minor Int           @default(0)
+  group_id          String
+  group             ModifierGroup @relation(fields: [group_id], references: [id])
+}
+
+model ModifierGroup {
+  id         String     @id @default(uuid())
+  name       String
+  min_select Int        @default(0)
+  max_select Int        @default(1)
+  modifiers  Modifier[]
+}
+
+model Recipe {
+  id            String     @id @default(uuid())
+  menu_item_id  String
+  menu_item     MenuItem   @relation(fields: [menu_item_id], references: [id])
+  version       Int        @default(1)
+  ingredient_id String
+  ingredient    Ingredient @relation(fields: [ingredient_id], references: [id])
+  qty           Float
+  unit          String
+}
+
+model Ingredient {
+  id              String               @id @default(uuid())
+  branch_id       String
+  branch          Branch               @relation(fields: [branch_id], references: [id])
+  name            String
+  unit            String               // "g" | "ml" | "pcs" etc.
+  reorder_point   Float
+  reorder_qty     Float
+  recipes         Recipe[]
+  stock_movements StockMovement[]
+  po_lines        PurchaseOrderLine[]
+}
+
+model StockMovement {
+  id            String     @id @default(uuid())
+  branch_id     String
+  branch        Branch     @relation(fields: [branch_id], references: [id])
+  ingredient_id String
+  ingredient    Ingredient @relation(fields: [ingredient_id], references: [id])
+  delta_qty     Float      // positive for additions (receiving), negative for reductions (sales, waste)
+  reason        String     // "sale" | "waste" | "transfer_in" | "transfer_out" | "adjustment" | "receiving"
+  reference_id  String?    // e.g. order_item_id or purchase_order_id
+  created_by    String     // staff_id
+  created_at    DateTime   @default(now())
+}
+
+model Supplier {
+  id              String          @id @default(uuid())
+  branch_id       String
+  branch          Branch          @relation(fields: [branch_id], references: [id])
+  name            String
+  contact_info    String
+  purchase_orders PurchaseOrder[]
+}
+
+model PurchaseOrder {
+  id          String              @id @default(uuid())
+  branch_id   String
+  branch      Branch              @relation(fields: [branch_id], references: [id])
+  supplier_id String
+  supplier    Supplier            @relation(fields: [supplier_id], references: [id])
+  status      String              // "draft" | "ordered" | "received" | "cancelled"
+  expected_at DateTime?
+  lines       PurchaseOrderLine[]
+}
+
+model PurchaseOrderLine {
+  id                String        @id @default(uuid())
+  purchase_order_id String
+  purchase_order    PurchaseOrder @relation(fields: [purchase_order_id], references: [id])
+  ingredient_id     String
+  ingredient        Ingredient    @relation(fields: [ingredient_id], references: [id])
+  qty_ordered       Float
+  qty_received      Float         @default(0)
+  unit_cost_minor   Int
+}
+
+model Table {
+  id           String        @id @default(uuid())
+  branch_id    String
+  branch       Branch        @relation(fields: [branch_id], references: [id])
+  section_id   String        // e.g., "patio", "main"
+  label        String        // e.g., "Table 1"
+  seats        Int
+  status       String        // "free" | "seated" | "ordered" | "billed" | "dirty" | "reserved"
+  reservations Reservation[]
+  orders       Order[]
+}
+
+model Reservation {
+  id          String   @id @default(uuid())
+  branch_id   String
+  branch      Branch   @relation(fields: [branch_id], references: [id])
+  table_id    String?
+  table       Table?   @relation(fields: [table_id], references: [id])
+  customer_id String
+  customer    Customer @relation(fields: [customer_id], references: [id])
+  party_size  Int
+  time_slot   DateTime
+  status      String   // "pending" | "confirmed" | "seated" | "cancelled" | "no_show"
+}
+
+model Order {
+  id                 String      @id @default(uuid())
+  branch_id          String
+  branch             Branch      @relation(fields: [branch_id], references: [id])
+  table_id           String?
+  table              Table?      @relation(fields: [table_id], references: [id])
+  order_type         String      // "dine_in" | "takeaway" | "delivery" | "kiosk" | "online"
+  status             String      // "DRAFT" | "PLACED" | "IN_PREPARATION" | "READY" | "SERVED" | "COMPLETED" | "VOIDED" | "ABANDONED"
+  customer_id        String?
+  customer           Customer?   @relation(fields: [customer_id], references: [id])
+  subtotal_minor     Int         @default(0)
+  discount_minor     Int         @default(0)
+  tax_minor          Int         @default(0)
+  total_minor        Int         @default(0)
+  created_at         DateTime    @default(now())
+  completed_at       DateTime?
+  terminal_id        String
+  terminal           Terminal    @relation(fields: [terminal_id], references: [id])
+  client_generated_id String?     @unique
+  items              OrderItem[]
+  payments           Payment[]
+  discounts          Discount[]
+}
+
+model OrderItem {
+  id                       String    @id @default(uuid())
+  order_id                 String
+  order                    Order     @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  menu_item_id             String
+  menu_item                MenuItem  @relation(fields: [menu_item_id], references: [id])
+  recipe_version_snapshot  Int
+  quantity                 Int
+  unit_price_minor         Int
+  modifiers_snapshot       String    // JSON array of modifiers selected at time of order
+  station                  String    // "kitchen" | "bar" | "espresso" etc.
+  item_status              String    // "new" | "acknowledged" | "in_progress" | "ready" | "served" | "voided"
+  discounts                Discount[]
+}
+
+model Discount {
+  id            String     @id @default(uuid())
+  order_id      String?
+  order         Order?     @relation(fields: [order_id], references: [id])
+  order_item_id String?
+  order_item    OrderItem? @relation(fields: [order_item_id], references: [id])
+  type          String     // "percentage" | "amount" | "comp"
+  value         Int        // percentage or minor units amount
+  approved_by   String?    // staff_id
+  reason        String
+}
+
+model Payment {
+  id                  String   @id @default(uuid())
+  order_id            String
+  order               Order    @relation(fields: [order_id], references: [id])
+  method              String   // "cash" | "card" | "wallet" | "loyalty" | "gift_card" | "store_credit"
+  amount_minor        Int
+  status              String   // "pending" | "captured" | "failed" | "refunded"
+  gateway_ref         String?
+  idempotency_key     String?  @unique
+  original_payment_id String?  // self-reference if reversing
+  created_at          DateTime @default(now())
+}
+
+model Customer {
+  id             String          @id @default(uuid())
+  company_id     String
+  company        Company         @relation(fields: [company_id], references: [id])
+  name           String
+  contact_hashed String          // lookup hash for GDPR/privacy compliance
+  allergens_notes String?
+  orders         Order[]
+  reservations   Reservation[]
+  loyalty_account LoyaltyAccount?
+}
+
+model LoyaltyAccount {
+  id              String          @id @default(uuid())
+  customer_id     String          @unique
+  customer        Customer        @relation(fields: [customer_id], references: [id])
+  points_balance  Int             @default(0)
+  tier            String          @default("bronze") // "bronze" | "silver" | "gold"
+  ledgers         LoyaltyLedger[]
+}
+
+model LoyaltyLedger {
+  id                 String         @id @default(uuid())
+  loyalty_account_id String
+  loyalty_account    LoyaltyAccount @relation(fields: [loyalty_account_id], references: [id])
+  delta_points       Int
+  reason             String
+  reference_id       String?
+  created_at         DateTime       @default(now())
+}
+
+model Coupon {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  rules       String   // JSON string of conditions
+  valid_from  DateTime
+  valid_to    DateTime
+  usage_limit Int
+  used_count  Int      @default(0)
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  actor_id    String   // staff_id
+  action      String   // e.g. "order.void", "price.override"
+  entity_type String   // e.g. "Order", "MenuItem"
+  entity_id   String
+  before      String?  // JSON string before state
+  after       String?  // JSON string after state
+  reason      String?
+  created_at  DateTime @default(now())
+}
