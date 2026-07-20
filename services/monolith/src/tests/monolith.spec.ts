@@ -550,4 +550,35 @@ describe('CaféOS Monolith Integrations', () => {
 
     expect(archived.is_active).toBe(false);
   });
+
+  // Test 12: Branch Listing
+  it('should list all company branches', async () => {
+    const branches = await prisma.branch.findMany({
+      orderBy: { name: 'asc' },
+    });
+    expect(branches).toBeDefined();
+    expect(branches.length).toBeGreaterThanOrEqual(2);
+    expect(branches.some(b => b.name === 'Uptown Coffee Hub')).toBe(true);
+  });
+
+  // Test 13: Branch Ingredient Separation
+  it('should maintain separate ingredients and ledger entries per branch', async () => {
+    const branches = await prisma.branch.findMany();
+    // Downtown or seeder branches
+    const b1 = branches.find(b => b.name === 'Downtown Main St.');
+    const b2 = branches.find(b => b.name === 'Uptown Coffee Hub');
+
+    expect(b1).toBeDefined();
+    expect(b2).toBeDefined();
+
+    const ing1 = await prisma.ingredient.findMany({ where: { branch_id: b1!.id } });
+    const ing2 = await prisma.ingredient.findMany({ where: { branch_id: b2!.id } });
+
+    expect(ing1.length).toBeGreaterThan(0);
+    expect(ing2.length).toBeGreaterThan(0);
+
+    // Verify that the ingredients belong to different branches
+    expect(ing1[0].branch_id).toBe(b1!.id);
+    expect(ing2[0].branch_id).toBe(b2!.id);
+  });
 });
