@@ -1,0 +1,24 @@
+{
+  "name": "cafe-management-system-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Enterprise CafeOS Multi-Branch Cafe Management System",
+  "workspaces": [
+    "apps/*",
+    "services/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:backend": "npm run dev --workspace=services/monolith",
+    "dev:pos": "npm run dev --workspace=apps/pos-terminal",
+    "dev:kds": "npm run dev --workspace=apps/kds",
+    "dev:admin": "npm run dev --workspace=apps/admin-dashboard",
+    "dev": "concurrently \"npm run dev:backend\" \"npm run dev:pos\" \"npm run dev:kds\" \"npm run dev:admin\"",
+    "build": "npm run build --workspaces",
+    "test": "npm run test --workspaces"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2",
+    "typescript": "^5.4.5"
+  }
+}
