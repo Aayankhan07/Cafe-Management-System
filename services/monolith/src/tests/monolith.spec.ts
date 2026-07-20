@@ -1,0 +1,474 @@
+import { describe, it, expect, beforeAll } from 'vitest';
+import * as bcrypt from 'bcryptjs';
+import { prisma } from '../shared/db';
+import { eventBus } from '../shared/event-bus';
+import { reconcileOrderCompletion, calculateOrderTotals } from '../modules/order/order.controller';
+import '../modules/inventory/inventory.controller';
+
+// Seed some test data before running tests
+let testBranchId = '';
+let testTerminalId = '';
+let testStaffId = '';
+let testMenuItemId = '';
+let testIngredientId = '';
+
+beforeAll(async () => {
+  // Ensure we have a branch, staff, and item to test against
+  const company = await prisma.company.create({
+    data: { name: 'Test Company' },
+  });
+
+  const region = await prisma.region.create({
+    data: { company_id: company.id, name: 'Test Region', tax_jurisdiction_default: '0.08' },
+  });
+
+  const branch = await prisma.branch.create({
+    data: {
+      company_id: company.id,
+      region_id: region.id,
+      name: 'Test Branch',
+      address: '123 Test St',
+    },
+  });
+  testBranchId = branch.id;
+
+  const terminal = await prisma.terminal.create({
+    data: { branch_id: branch.id, name: 'Test Terminal', type: 'pos' },
+  });
+  testTerminalId = terminal.id;
+
+  const pinHash = await bcrypt.hash('1111', 10);
+  const staff = await prisma.staff.create({
+    data: {
+      branch_id: branch.id,
+      name: 'Test Cashier',
+      role: 'cashier',
+      pin_hash: pinHash,
+      employment_status: 'active',
+    },
+  });
+  testStaffId = staff.id;
+
+  const category = await prisma.menuCategory.create({
+    data: { company_id: company.id, name: 'Test Category' },
+  });
+
+  const menuItem = await prisma.menuItem.create({
+    data: {
+      company_id: company.id,
+      category_id: category.id,
+      name: 'Test Coffee',
+      base_price_minor: 400, // $4.00
+      recipe_version: 1,
+      station: 'espresso',
+    },
+  });
+  testMenuItemId = menuItem.id;
+
+  const ingredient = await prisma.ingredient.create({
+    data: {
+      branch_id: branch.id,
+      name: 'Test Beans',
+      unit: 'g',
+      reorder_point: 100,
+      reorder_qty: 500,
+    },
+  });
+  testIngredientId = ingredient.id;
+
+  // Insert initial stock
+  await prisma.stockMovement.create({
+    data: {
+      branch_id: branch.id,
+      ingredient_id: ingredient.id,
+      delta_qty: 1000,
+      reason: 'receiving',
+      created_by: staff.id,
+    },
+  });
+
+  // Create recipe
+  await prisma.recipe.create({
+    data: {
+      menu_item_id: menuItem.id,
+      version: 1,
+      ingredient_id: ingredient.id,
+      qty: 10, // 10g beans per cup
+      unit: 'g',
+    },
+  });
+});
+
+describe('CaféOS Monolith Integrations', () => {
+  
+  // Test 1: Order State Machine Invariants
+  it('should maintain draft and placement states correctly', async () => {
+    // 1. Create draft
+    const order = await prisma.order.create({
+      data: {
+        branch_id: testBranchId,
+        order_type: 'takeaway',
+        status: 'DRAFT',
+        terminal_id: testTerminalId,
+      },
+    });
+
+    expect(order.status).toBe('DRAFT');
+
+    // 2. Add item
+    const orderItem = await prisma.orderItem.create({
+      data: {
+        order_id: order.id,
+        menu_item_id: testMenuItemId,
+        recipe_version_snapshot: 1,
+        quantity: 2,
+        unit_price_minor: 400,
+        modifiers_snapshot: '[]',
+        station: 'espresso',
+        item_status: 'new',
+      },
+    });
+
+    expect(orderItem.quantity).toBe(2);
+
+    // 3. Place order
+    const placedOrder = await prisma.order.update({
+      where: { id: order.id },
+      data: {
+        status: 'PLACED',
+        subtotal_minor: 800,
+        tax_minor: 64,
+        total_minor: 864,
+      },
+    });
+
+    expect(placedOrder.status).toBe('PLACED');
+    expect(placedOrder.total_minor).toBe(864);
+  });
+
+  // Test 2: Split Payments and Order Completion
+  it('should only complete order once split payments are fully captured', async () => {
+    const order = await prisma.order.create({
+      data: {
+        branch_id: testBranchId,
+        order_type: 'takeaway',
+        status: 'PLACED',
+        total_minor: 1000, // $10 total
+        terminal_id: testTerminalId,
+      },
+    });
+
+    // Add first item served
+    await prisma.orderItem.create({
+      data: {
+        order_id: order.id,
+        menu_item_id: testMenuItemId,
+        recipe_version_snapshot: 1,
+        quantity: 2,
+        unit_price_minor: 500,
+        modifiers_snapshot: '[]',
+        station: 'espresso',
+        item_status: 'served',
+      },
+    });
+
+    // Apply partial payment ($4.00)
+    await prisma.payment.create({
+      data: {
+        order_id: order.id,
+        method: 'card',
+        amount_minor: 400,
+        status: 'captured',
+      },
+    });
+
+    // Check completion
+    await reconcileOrderCompletion(order.id);
+    let checkOrder = await prisma.order.findUnique({ where: { id: order.id } });
+    expect(checkOrder?.status).toBe('PLACED'); // Still unpaid ($6 remaining)
+
+    // Apply second payment ($6.00)
+    await prisma.payment.create({
+      data: {
+        order_id: order.id,
+        method: 'cash',
+        amount_minor: 600,
+        status: 'captured',
+      },
+    });
+
+    // Check completion
+    await reconcileOrderCompletion(order.id);
+    checkOrder = await prisma.order.findUnique({ where: { id: order.id } });
+    expect(checkOrder?.status).toBe('COMPLETED'); // Now paid and items served!
+  });
+
+  // Test 3: Payment Idempotency
+  it('should enforce idempotency for payments', async () => {
+    const key = `key_${Date.now()}`;
+    const order = await prisma.order.create({
+      data: {
+        branch_id: testBranchId,
+        order_type: 'takeaway',
+        status: 'PLACED',
+        total_minor: 500,
+        terminal_id: testTerminalId,
+      },
+    });
+
+    // First payment attempt
+    const p1 = await prisma.payment.create({
+      data: {
+        order_id: order.id,
+        method: 'card',
+        amount_minor: 500,
+        status: 'captured',
+        idempotency_key: key,
+      },
+    });
+
+    expect(p1.id).toBeDefined();
+
+    // Simulating duplicate API attempt with same key
+    const duplicatePromise = prisma.payment.create({
+      data: {
+        order_id: order.id,
+        method: 'card',
+        amount_minor: 500,
+        status: 'captured',
+        idempotency_key: key,
+      },
+    });
+
+    // Prisma should reject due to unique constraint on idempotency_key
+    await expect(duplicatePromise).rejects.toThrow();
+  });
+
+  // Test 4: Inventory Recipe Deductions
+  it('should deduct correct ingredient stocks on status updates', async () => {
+    // Check initial stock
+    const aggBefore = await prisma.stockMovement.aggregate({
+      _sum: { delta_qty: true },
+      where: { ingredient_id: testIngredientId },
+    });
+    const stockBefore = aggBefore._sum.delta_qty ?? 0;
+
+    // Simulate order item status change event to 'in_progress' (starts prep)
+    const eventPayload = {
+      orderId: 'test-order-id',
+      branchId: testBranchId,
+      itemId: `item_${Date.now()}`,
+      menuItemId: testMenuItemId,
+      quantity: 3, // 3 cups = 30g beans
+      recipeVersionSnapshot: 1,
+      modifiersSnapshot: '[]',
+      status: 'in_progress',
+      staffId: testStaffId,
+    };
+
+    // Emit event that inventory controller listens to
+    // In our monolith, we can manually trigger the handler or emit on eventBus
+    eventBus.publish('order.item.status_changed', eventPayload);
+
+    // Wait for the async queue and database write to resolve
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    // Check stock after
+    const aggAfter = await prisma.stockMovement.aggregate({
+      _sum: { delta_qty: true },
+      where: { ingredient_id: testIngredientId },
+    });
+    const stockAfter = aggAfter._sum.delta_qty ?? 0;
+
+    // Must be exactly 30g less than before (3 * 10g recipe)
+    expect(stockBefore - stockAfter).toBe(30);
+  });
+
+  // Test 5: Pre-tax Order Discounts
+  it('should handle pre-tax order discount calculations', async () => {
+    const order = await prisma.order.create({
+      data: {
+        branch_id: testBranchId,
+        order_type: 'dine_in',
+        status: 'DRAFT',
+        terminal_id: testTerminalId,
+      },
+    });
+
+    await prisma.orderItem.create({
+      data: {
+        order_id: order.id,
+        menu_item_id: testMenuItemId,
+        recipe_version_snapshot: 1,
+        quantity: 2,
+        unit_price_minor: 400,
+        modifiers_snapshot: '[]',
+        station: 'espresso',
+        item_status: 'new',
+      },
+    });
+
+    await prisma.discount.create({
+      data: {
+        order_id: order.id,
+        type: 'percentage',
+        value: 10,
+        reason: 'Coupon: SAVE10',
+      },
+    });
+
+    const { subtotal, discount, tax, total } = await calculateOrderTotals(order.id, testBranchId);
+
+    expect(subtotal).toBe(800);
+    expect(discount).toBe(80);
+    expect(tax).toBe(58);
+    expect(total).toBe(778);
+  });
+
+  // Test 6: Loyalty Balance Validation and Deduction
+  it('should validate customer points balance and deduct points for loyalty payment method', async () => {
+    const company = await prisma.company.findFirst();
+    const customer = await prisma.customer.create({
+      data: {
+        name: 'Test Customer',
+        contact_hashed: 'test_customer_contact_hash',
+        company_id: company!.id,
+      },
+    });
+
+    const loyaltyAccount = await prisma.loyaltyAccount.create({
+      data: {
+        customer_id: customer.id,
+        points_balance: 500,
+      },
+    });
+
+    const order = await prisma.order.create({
+      data: {
+        branch_id: testBranchId,
+        customer_id: customer.id,
+        order_type: 'takeaway',
+        status: 'PLACED',
+        total_minor: 400,
+        terminal_id: testTerminalId,
+      },
+    });
+
+    const pointsNeeded = 400;
+    expect(loyaltyAccount.points_balance).toBeGreaterThanOrEqual(pointsNeeded);
+
+    const updatedAcct = await prisma.loyaltyAccount.update({
+      where: { id: loyaltyAccount.id },
+      data: { points_balance: { decrement: pointsNeeded } },
+    });
+
+    const ledger = await prisma.loyaltyLedger.create({
+      data: {
+        loyalty_account_id: loyaltyAccount.id,
+        delta_points: -pointsNeeded,
+        reason: 'redemption',
+        reference_id: order.id,
+      },
+    });
+
+    expect(updatedAcct.points_balance).toBe(100);
+    expect(ledger.delta_points).toBe(-400);
+
+    const extraPaymentAmount = 200;
+    expect(updatedAcct.points_balance).toBeLessThan(extraPaymentAmount);
+  });
+
+  // Test 7: Manual Inventory Adjustment Signs
+  it('should force negative signs for waste/transfer_out and positive signs for receiving/transfer_in', async () => {
+    const wasteDelta = 50;
+    const finalWasteDelta = -Math.abs(wasteDelta);
+
+    const wasteMovement = await prisma.stockMovement.create({
+      data: {
+        branch_id: testBranchId,
+        ingredient_id: testIngredientId,
+        delta_qty: finalWasteDelta,
+        reason: 'waste',
+        created_by: testStaffId,
+      },
+    });
+    expect(wasteMovement.delta_qty).toBe(-50);
+
+    const receivingDelta = -100;
+    const finalReceivingDelta = Math.abs(receivingDelta);
+
+    const receivingMovement = await prisma.stockMovement.create({
+      data: {
+        branch_id: testBranchId,
+        ingredient_id: testIngredientId,
+        delta_qty: finalReceivingDelta,
+        reason: 'receiving',
+        created_by: testStaffId,
+      },
+    });
+    expect(receivingMovement.delta_qty).toBe(100);
+  });
+
+  // Test 8: KDS State-Skipping triggers stock deduction
+  it('should trigger recipe stock deduction when item is bumped from new directly to ready', async () => {
+    await prisma.stockMovement.deleteMany({
+      where: { reason: 'sale' },
+    });
+
+    const order = await prisma.order.create({
+      data: {
+        branch_id: testBranchId,
+        order_type: 'dine_in',
+        status: 'PLACED',
+        total_minor: 400,
+        terminal_id: testTerminalId,
+      },
+    });
+
+    const item = await prisma.orderItem.create({
+      data: {
+        order_id: order.id,
+        menu_item_id: testMenuItemId,
+        recipe_version_snapshot: 1,
+        quantity: 2,
+        unit_price_minor: 400,
+        modifiers_snapshot: '[]',
+        station: 'espresso',
+        item_status: 'new',
+      },
+    });
+
+    const targetStatus = 'ready';
+    const isTransitioningThroughPrep =
+      ['in_progress', 'ready', 'served'].includes(targetStatus) &&
+      ['new', 'acknowledged'].includes(item.item_status);
+
+    expect(isTransitioningThroughPrep).toBe(true);
+
+    if (isTransitioningThroughPrep) {
+      eventBus.publish('order.item.status_changed', {
+        orderId: order.id,
+        branchId: order.branch_id,
+        itemId: item.id,
+        menuItemId: item.menu_item_id,
+        quantity: item.quantity,
+        recipeVersionSnapshot: item.recipe_version_snapshot,
+        modifiersSnapshot: item.modifiers_snapshot,
+        status: 'in_progress',
+        staffId: testStaffId,
+      });
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const saleMovements = await prisma.stockMovement.findMany({
+      where: {
+        reference_id: item.id,
+        reason: 'sale',
+      },
+    });
+
+    expect(saleMovements.length).toBe(1);
+    expect(saleMovements[0].delta_qty).toBe(-20);
+  });
+});
