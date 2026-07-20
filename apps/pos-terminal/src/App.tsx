@@ -66,6 +66,7 @@ export default function App() {
 
   // Checkout Modal
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [isOrderTypeModalOpen, setIsOrderTypeModalOpen] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'loyalty'>('cash');
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentsApplied, setPaymentsApplied] = useState<any[]>([]);
@@ -126,10 +127,10 @@ export default function App() {
     ws.onmessage = (event) => {
       const payload = JSON.parse(event.data);
       if (payload.type === 'inventory.low_stock') {
-        const text = `⚠️ LOW STOCK: ${payload.data.name} is running low (${payload.data.currentStock} remaining)`;
+        const text = `LOW STOCK: ${payload.data.name} is running low (${payload.data.currentStock} remaining)`;
         setAlerts((prev) => [text, ...prev].slice(0, 3));
       } else if (payload.type === 'inventory.oversell_risk') {
-        const text = `🚨 OVERSELL RISK: ${payload.data.name} stock went negative (${payload.data.currentStock}!)`;
+        const text = `OVERSELL RISK: ${payload.data.name} stock went negative (${payload.data.currentStock}!)`;
         setAlerts((prev) => [text, ...prev].slice(0, 3));
       }
     };
@@ -287,8 +288,13 @@ export default function App() {
   const cartTotal = cartSubtotal + cartTax;
 
   // Checkout process
-  const handleStartCheckout = async () => {
+  const handleStartCheckout = () => {
     if (cart.length === 0) return;
+    setIsOrderTypeModalOpen(true);
+  };
+
+  const handleCreateOrderAndCheckout = async (type: 'dine_in' | 'takeaway') => {
+    setIsOrderTypeModalOpen(false);
 
     try {
       // 1. Create Draft Order
@@ -299,8 +305,8 @@ export default function App() {
           'Authorization': `Bearer ${authToken}`
         },
         body: JSON.stringify({
-          table_id: selectedTable?.id || null,
-          order_type: orderType,
+          table_id: null,
+          order_type: type,
           terminal_id: 'pos-terminal-01',
         }),
       });
@@ -407,14 +413,34 @@ export default function App() {
 
   if (!currentStaff) {
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', gap: '24px' }}>
-        <h1 style={{ fontSize: '32px', fontWeight: 700, color: 'var(--accent-primary)' }}>☕ CaféOS</h1>
-        <Card elevation="lg" style={{ padding: '32px', width: '320px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          <h2 style={{ textAlign: 'center', color: 'var(--text-primary)', fontWeight: 600 }}>Enter Staff PIN</h2>
-          <div style={{ fontSize: '24px', fontWeight: 700, letterSpacing: '8px', textAlign: 'center', borderBottom: '2px solid var(--shadow-dark)', paddingBottom: '8px', height: '40px' }}>
-            {pin.replace(/./g, '•')}
+      <div style={{
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        height: '100vh',
+        gap: '24px',
+        background: 'linear-gradient(135deg, var(--bg-base) 0%, var(--shadow-dark) 100%)'
+      }}>
+        <h1 style={{ fontSize: '38px', fontWeight: 800, color: 'var(--accent-primary)', fontFamily: 'var(--font-display)', letterSpacing: '-0.5px' }}>CaféOS</h1>
+        <Card className="glass-surface" elevation="lg" style={{ padding: '36px', width: '350px', display: 'flex', flexDirection: 'column', gap: '24px', border: '1px solid rgba(255, 255, 255, 0.4)' }}>
+          <h2 style={{ textAlign: 'center', color: 'var(--text-primary)', fontWeight: 700, fontSize: '18px', letterSpacing: '0.5px' }}>Enter Staff PIN</h2>
+          <div style={{ display: 'flex', gap: '16px', justifyContent: 'center', margin: '8px 0', height: '24px', alignItems: 'center' }}>
+            {[0, 1, 2, 3].map((idx) => (
+              <div
+                key={idx}
+                style={{
+                  width: '16px',
+                  height: '16px',
+                  borderRadius: '50%',
+                  backgroundColor: pin.length > idx ? 'var(--accent-primary)' : 'var(--shadow-dark-strong)',
+                  boxShadow: pin.length > idx ? '0 0 10px var(--accent-primary)' : 'none',
+                  transition: 'all 0.15s ease'
+                }}
+              />
+            ))}
           </div>
-          {authError && <div style={{ color: 'var(--status-error)', fontSize: '13px', textAlign: 'center' }}>{authError}</div>}
+          {authError && <div style={{ color: 'var(--status-error)', fontSize: '13px', textAlign: 'center', fontWeight: 600 }}>{authError}</div>}
           <Keypad
             onKeyPress={(char) => setPin((prev) => (prev.length < 4 ? prev + char : prev))}
             onClear={() => setPin('')}
@@ -422,7 +448,7 @@ export default function App() {
             onSubmit={handlePinSubmit}
           />
         </Card>
-        <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>Dev PINs: Cashier [1234] | Manager [5678] | Admin [9999]</span>
+        <span style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 500 }}>Dev PINs: Cashier [1234] | Manager [5678] | Admin [9999]</span>
       </div>
     );
   }
@@ -444,7 +470,7 @@ export default function App() {
         )}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>👤 {currentStaff.name} ({currentStaff.role})</span>
+          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currentStaff.name} ({currentStaff.role})</span>
           {tillSession ? (
             <Button variant="destructive" onClick={handleCloseTill} style={{ padding: '8px 16px', fontSize: '13px' }}>Close Shift (${(tillSession.opening_float_minor / 100)})</Button>
           ) : (
@@ -458,26 +484,7 @@ export default function App() {
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         {/* Left column: Menu Grid */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '16px', overflowY: 'auto', gap: '16px' }}>
-          {/* Table list selection */}
-          <div style={{ display: 'flex', gap: '12px', overflowX: 'auto', paddingBottom: '8px' }}>
-            <Button
-              onClick={() => { setSelectedTable(null); setOrderType('takeaway'); }}
-              variant={!selectedTable ? 'accent' : 'neutral'}
-              style={{ padding: '8px 16px', borderRadius: '12px', flexShrink: 0 }}
-            >
-              🛍️ Takeaway / Quick Sale
-            </Button>
-            {tables.map((tbl) => (
-              <Button
-                key={tbl.id}
-                onClick={() => { setSelectedTable(tbl); setOrderType('dine_in'); }}
-                variant={selectedTable?.id === tbl.id ? 'accent' : 'neutral'}
-                style={{ padding: '8px 16px', borderRadius: '12px', flexShrink: 0 }}
-              >
-                🪑 {tbl.label} (Seats {tbl.seats}) - {tbl.status}
-              </Button>
-            ))}
-          </div>
+          {/* Table list selection removed */}
 
           {/* Categories bar */}
           <div style={{ display: 'flex', gap: '12px', overflowX: 'auto', paddingBottom: '8px' }}>
@@ -494,23 +501,49 @@ export default function App() {
           </div>
 
           {/* Menu Items Grid */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '20px', padding: '8px 0' }}>
-            {selectedCategory?.items.map((item) => (
-              <Card
-                key={item.id}
-                interactive
-                onClick={() => addToCartClick(item)}
-                style={{ height: '140px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '16px' }}
-              >
-                <div style={{ fontWeight: 700, fontSize: '16px', color: 'var(--text-primary)' }}>{item.name}</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Badge label={item.station} type="info" style={{ fontSize: '11px', padding: '2px 6px' }} />
-                  <div style={{ fontSize: '18px', fontWeight: 700, color: 'var(--accent-primary)' }}>
-                    ${(item.base_price_minor / 100).toFixed(2)}
+          <div className="animate-fade-in" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: '20px', padding: '8px 0' }}>
+            {selectedCategory?.items.map((item) => {
+              const initials = item.name.split(' ').map((w: any) => w[0]).join('').slice(0, 2).toUpperCase();
+              return (
+                <Card
+                  key={item.id}
+                  interactive
+                  onClick={() => addToCartClick(item)}
+                  style={{
+                    height: '150px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    padding: '20px',
+                    position: 'relative',
+                    overflow: 'hidden'
+                  }}
+                >
+                  {/* Decorative faint initial stamp in the background */}
+                  <div style={{
+                    position: 'absolute',
+                    right: '-10px',
+                    bottom: '-15px',
+                    fontSize: '96px',
+                    fontWeight: 900,
+                    color: 'var(--shadow-dark-strong)',
+                    opacity: 0.18,
+                    pointerEvents: 'none',
+                    fontFamily: 'var(--font-display)',
+                  }}>
+                    {initials}
                   </div>
-                </div>
-              </Card>
-            ))}
+
+                  <div style={{ fontWeight: 700, fontSize: '16px', color: 'var(--text-primary)', zIndex: 1, lineHeight: '1.2' }}>{item.name}</div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', zIndex: 1 }}>
+                    <Badge label={item.station} type="info" style={{ fontSize: '11px', padding: '3px 8px', textTransform: 'capitalize' }} />
+                    <div style={{ fontSize: '18px', fontWeight: 800, color: 'var(--accent-primary)', fontFamily: 'var(--font-display)' }}>
+                      ${(item.base_price_minor / 100).toFixed(2)}
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
           </div>
         </div>
 
@@ -518,7 +551,7 @@ export default function App() {
         <div style={{ width: '420px', borderLeft: '1px solid var(--shadow-dark)', backgroundColor: 'var(--surface-raised)', display: 'flex', flexDirection: 'column' }}>
           <div style={{ padding: '16px', borderBottom: '1px solid var(--shadow-dark)' }}>
             <h2 style={{ fontSize: '18px', fontWeight: 700, color: 'var(--text-primary)' }}>
-              Current Ticket {selectedTable ? `(${selectedTable.label})` : '(Quick Takeaway)'}
+              Current Ticket
             </h2>
           </div>
 
@@ -570,7 +603,7 @@ export default function App() {
               onClick={handleStartCheckout}
               style={{ height: '56px', fontSize: '18px', fontWeight: 700, borderRadius: '16px', marginTop: '8px' }}
             >
-              {tillSession ? '💳 Charge / Checkout' : '⚠️ Till Session Closed'}
+              {tillSession ? 'Charge / Checkout' : 'Till Session Closed'}
             </Button>
           </div>
         </div>
@@ -639,7 +672,7 @@ export default function App() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 {paymentsApplied.map((p, idx) => (
                   <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 12px', background: 'var(--bg-base)', borderRadius: '8px' }}>
-                    <span style={{ textTransform: 'capitalize' }}>✔️ {p.method}</span>
+                    <span style={{ textTransform: 'capitalize' }}>{p.method}</span>
                     <span>${(p.amount_minor / 100).toFixed(2)}</span>
                   </div>
                 ))}
@@ -677,6 +710,30 @@ export default function App() {
 
           <Button variant="accent" onClick={handleApplyPayment} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Submit Payment
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Checkout Order Type Prompt Modal */}
+      <Modal
+        isOpen={isOrderTypeModalOpen}
+        onClose={() => setIsOrderTypeModalOpen(false)}
+        title="Dine-In or Takeout?"
+      >
+        <div style={{ display: 'flex', gap: '20px', padding: '16px 0' }}>
+          <Button
+            variant="accent"
+            onClick={() => handleCreateOrderAndCheckout('takeaway')}
+            style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
+          >
+            Takeout
+          </Button>
+          <Button
+            variant="accent"
+            onClick={() => handleCreateOrderAndCheckout('dine_in')}
+            style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
+          >
+            Dine-In
           </Button>
         </div>
       </Modal>
