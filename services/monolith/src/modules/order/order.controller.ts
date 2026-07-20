@@ -519,12 +519,22 @@ orderRouter.get('/:id', authenticate, async (req, res) => {
 });
 
 // 7. List Orders (Cursor-based pagination)
-orderRouter.get('/', authenticate, async (req, res) => {
+orderRouter.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
   const limit = parseInt(req.query.limit as string) || 10;
   const cursor = req.query.cursor as string;
+  let branchId = req.query.branchId as string;
+  if (!branchId && req.staff) {
+    branchId = req.staff.branch_id;
+  }
+
+  const where: any = {};
+  if (branchId) {
+    where.branch_id = branchId;
+  }
 
   try {
     const orders = await prisma.order.findMany({
+      where,
       take: limit,
       skip: cursor ? 1 : 0,
       cursor: cursor ? { id: cursor } : undefined,
