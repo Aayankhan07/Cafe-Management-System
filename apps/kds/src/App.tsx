@@ -33,6 +33,8 @@ export default function App() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [time, setTime] = useState(Date.now());
+  const [branches, setBranches] = useState<any[]>([]);
+  const [selectedBranchId, setSelectedBranchId] = useState<string>('');
 
   // Periodically force re-render to update elapsed timers
   useEffect(() => {
@@ -40,15 +42,38 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Fetch initial orders
+  // Fetch initial orders and branches
   useEffect(() => {
-    fetchActiveOrders();
+    fetchBranches();
     connectWebSocket();
   }, []);
 
+  useEffect(() => {
+    if (selectedBranchId) {
+      fetchActiveOrders();
+    }
+  }, [selectedBranchId]);
+
+  const fetchBranches = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/branches`, {
+        headers: { 'x-staff-pin': '1234' },
+      });
+      const data = await res.json();
+      if (res.ok && data.branches?.length > 0) {
+        setBranches(data.branches);
+        setSelectedBranchId(data.branches[0].id);
+      }
+    } catch (err) {
+      console.error('Error fetching branches:', err);
+    }
+  };
+
   const fetchActiveOrders = async () => {
     try {
-      const res = await fetch(`${API_BASE}/orders?limit=30`);
+      const res = await fetch(`${API_BASE}/orders?limit=30&branchId=${selectedBranchId}`, {
+        headers: { 'x-staff-pin': '1234' }
+      });
       const data = await res.json();
       if (res.ok) {
         // Filter orders that are not in terminal states (COMPLETED, VOIDED, ABANDONED)
@@ -223,10 +248,10 @@ export default function App() {
       </header>
 
       {/* Ticket Grid Area */}
-      <div style={{ flex: 1, display: 'flex', gap: '20px', padding: '20px', overflowX: 'auto', alignItems: 'flex-start' }}>
+      <div style={{ flex: 1, display: 'flex', gap: '20px', padding: '24px', overflowX: 'auto', alignItems: 'flex-start' }}>
         {filteredOrders.length === 0 ? (
           <div style={{ margin: 'auto', fontSize: '20px', color: 'var(--text-secondary)' }}>
-            📭 No active tickets routing to this station.
+            No active tickets routing to this station.
           </div>
         ) : (
           filteredOrders.map((order) => {
@@ -235,28 +260,33 @@ export default function App() {
             return (
               <Card
                 key={order.id}
+                className={timeReport.overdue ? 'animate-pulse-ring' : ''}
                 style={{
-                  width: '300px',
+                  width: '320px',
                   flexShrink: 0,
-                  backgroundColor: '#2B2F38',
-                  border: timeReport.overdue ? '2px solid var(--status-error)' : 'none',
+                  backgroundColor: '#262A33',
+                  border: timeReport.overdue
+                    ? '2px solid var(--status-error)'
+                    : '1px solid rgba(255, 255, 255, 0.08)',
                   display: 'flex',
                   flexDirection: 'column',
                   maxHeight: '100%',
-                  padding: '16px',
-                  gap: '12px',
-                  boxShadow: 'var(--elevation-raised-sm)'
+                  padding: '20px',
+                  gap: '14px',
+                  boxShadow: 'var(--elevation-raised-sm)',
+                  borderRadius: '20px',
+                  transition: 'all 0.3s ease'
                 }}
               >
                 {/* Ticket Title */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '18px', fontWeight: 700 }}>
-                    {order.order_type === 'dine_in' ? `🪑 Table` : '🛍️ Takeaway'}
+                  <span style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'var(--font-display)', color: '#EDEFF3' }}>
+                    {order.order_type === 'dine_in' ? `Dine-In` : 'Takeout'}
                   </span>
                   <Badge type={timeReport.badgeType} label={`${timeReport.statusText} (${timeReport.timeText})`} />
                 </div>
 
-                <div style={{ fontSize: '13px', color: '#A6ABB5' }}>
+                <div style={{ fontSize: '12px', color: '#9CA3AF', fontWeight: 500 }}>
                   Placed: {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                 </div>
 
@@ -268,35 +298,47 @@ export default function App() {
                       modifiersList = JSON.parse(item.modifiers_snapshot);
                     } catch {}
 
+                    const borderLeftColor = item.item_status === 'served'
+                      ? 'var(--accent-secondary)'
+                      : item.item_status === 'ready'
+                      ? 'var(--accent-info)'
+                      : 'var(--accent-primary)';
+
                     return (
                       <div
                         key={item.id}
                         onClick={() => handleItemStatusClick(order.id, item.id, item.item_status)}
                         style={{
-                          padding: '10px',
-                          backgroundColor: '#363B46',
-                          borderRadius: '8px',
+                          padding: '12px',
+                          backgroundColor: '#2F3440',
+                          borderRadius: '12px',
                           cursor: 'pointer',
                           display: 'flex',
                           flexDirection: 'column',
-                          gap: '4px',
-                          borderLeft: item.item_status === 'served'
-                            ? '4px solid var(--accent-secondary)'
-                            : item.item_status === 'ready'
-                            ? '4px solid var(--accent-info)'
-                            : '4px solid var(--accent-primary)'
+                          gap: '6px',
+                          borderLeft: `4px solid ${borderLeftColor}`,
+                          boxShadow: 'inset 2px 2px 5px rgba(0, 0, 0, 0.2)',
+                          transition: 'all 0.15s ease'
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                          <div>{item.quantity}x {item.menu_item.name}</div>
-                          <span style={{ fontSize: '12px', textTransform: 'uppercase', color: 'var(--accent-secondary)' }}>
-                            {item.item_status}
-                          </span>
+                          <div style={{ color: '#EDEFF3', fontSize: '15px' }}>{item.quantity}x {item.menu_item.name}</div>
+                          <Badge
+                            type={
+                              item.item_status === 'served'
+                                ? 'success'
+                                : item.item_status === 'ready'
+                                ? 'info'
+                                : 'warning'
+                            }
+                            label={item.item_status}
+                            style={{ fontSize: '10px', padding: '2px 6px', textTransform: 'uppercase' }}
+                          />
                         </div>
 
                         {modifiersList.length > 0 && (
-                          <div style={{ fontSize: '12px', color: '#A6ABB5' }}>
-                            {modifiersList.map(m => m.name).join(', ')}
+                          <div style={{ fontSize: '12px', color: '#9CA3AF', paddingLeft: '2px' }}>
+                            ↳ {modifiersList.map(m => m.name).join(', ')}
                           </div>
                         )}
                       </div>
@@ -309,15 +351,18 @@ export default function App() {
                   variant="accent"
                   onClick={() => handleBumpTicket(order)}
                   style={{
-                    height: '64px', // Touch screen specification requirement
-                    borderRadius: '12px',
-                    fontSize: '18px',
-                    fontWeight: 700,
-                    backgroundColor: 'var(--accent-secondary)',
-                    boxShadow: 'none'
+                    height: '56px',
+                    borderRadius: '14px',
+                    fontSize: '16px',
+                    fontWeight: 800,
+                    fontFamily: 'var(--font-display)',
+                    background: 'linear-gradient(135deg, #589A74, #3E6E52)',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    marginTop: '8px'
                   }}
                 >
-                  Bump Ticket ✅
+                  Bump Ticket
                 </Button>
               </Card>
             );
