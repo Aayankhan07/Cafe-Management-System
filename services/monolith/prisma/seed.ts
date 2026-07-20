@@ -12,9 +12,14 @@ async function main() {
   const adminPinHash = await bcrypt.hash('9999', 10);
 
   // Generate Admin Dashboard Account
-  const adminEmail = 'admin@cafeos.dev';
-  const adminPassword = 'CafeOS-2026-Secure!';
+  const adminEmail = 'admin@cafeos.com';
+  const adminPassword = 'admin123';
   const adminPasswordHash = await bcrypt.hash(adminPassword, 10);
+
+  // Generate Manager Dashboard Account
+  const managerEmail = 'bob@cafeos.com';
+  const managerPassword = 'manager123';
+  const managerPasswordHash = await bcrypt.hash(managerPassword, 10);
 
   // 1. Create Company
   const company = await prisma.company.create({
@@ -92,6 +97,8 @@ async function main() {
       name: 'Bob Manager',
       role: 'manager',
       pin_hash: managerPinHash,
+      email: managerEmail,
+      password_hash: managerPasswordHash,
       employment_status: 'active',
     },
   });
@@ -597,6 +604,9 @@ async function main() {
   console.log(`🔑 Admin Dashboard Account:`);
   console.log(`📧 Email:    ${adminEmail}`);
   console.log(`🔒 Password: ${adminPassword}`);
+  console.log(`\n🔑 Manager Dashboard Account:`);
+  console.log(`📧 Email:    ${managerEmail}`);
+  console.log(`🔒 Password: ${managerPassword}`);
   console.log('======================================================\n');
 }
 
