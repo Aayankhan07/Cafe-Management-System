@@ -6,7 +6,10 @@ export const reportingRouter = Router();
 
 // 1. Dashboard KPIs (Today's Sales, Orders Count, Avg Ticket, Voids)
 reportingRouter.get('/kpis', authenticate, requirePermission('reporting:view_financial'), async (req: AuthenticatedRequest, res: Response) => {
-  const branchId = req.staff!.branch_id;
+  let branchId = req.staff!.branch_id;
+  if (req.staff!.role === 'admin' && req.query.branchId) {
+    branchId = req.query.branchId as string;
+  }
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
 
@@ -60,7 +63,10 @@ reportingRouter.get('/kpis', authenticate, requirePermission('reporting:view_fin
 
 // 2. Daily Sales Summary & Z-Report
 reportingRouter.get('/sales-summary', authenticate, requirePermission('reporting:view_financial'), async (req: AuthenticatedRequest, res: Response) => {
-  const branchId = req.staff!.branch_id;
+  let branchId = req.staff!.branch_id;
+  if (req.staff!.role === 'admin' && req.query.branchId) {
+    branchId = req.query.branchId as string;
+  }
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
 
@@ -144,7 +150,10 @@ reportingRouter.get('/sales-summary', authenticate, requirePermission('reporting
 
 // 3. COGS & Margins Report
 reportingRouter.get('/cogs', authenticate, requirePermission('reporting:view_financial'), async (req: AuthenticatedRequest, res: Response) => {
-  const branchId = req.staff!.branch_id;
+  let branchId = req.staff!.branch_id;
+  if (req.staff!.role === 'admin' && req.query.branchId) {
+    branchId = req.query.branchId as string;
+  }
 
   try {
     // 1. Get menu items sold
