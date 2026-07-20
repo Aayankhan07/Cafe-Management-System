@@ -56,7 +56,7 @@ export default function App() {
   const [staffProfile, setStaffProfile] = useState<any>(null);
 
   // Active View
-  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches' | 'staff'>('analytics');
 
   // View States
   const [kpis, setKpis] = useState<KPIS | null>(null);
@@ -103,6 +103,25 @@ export default function App() {
   const [editBranchCurrency, setEditBranchCurrency] = useState('USD');
   const [editBranchLocale, setEditBranchLocale] = useState('en-US');
 
+  // Employee management states
+  const [staffList, setStaffList] = useState<any[]>([]);
+  const [isAddingStaff, setIsAddingStaff] = useState(false);
+  const [isEditingStaff, setIsEditingStaff] = useState<any | null>(null);
+
+  const [newStaffName, setNewStaffName] = useState('');
+  const [newStaffRole, setNewStaffRole] = useState('cashier');
+  const [newStaffPin, setNewStaffPin] = useState('');
+  const [newStaffEmail, setNewStaffEmail] = useState('');
+  const [newStaffPassword, setNewStaffPassword] = useState('');
+  const [newStaffBranchId, setNewStaffBranchId] = useState('');
+
+  const [editStaffName, setEditStaffName] = useState('');
+  const [editStaffRole, setEditStaffRole] = useState('cashier');
+  const [editStaffPin, setEditStaffPin] = useState('');
+  const [editStaffEmail, setEditStaffEmail] = useState('');
+  const [editStaffPassword, setEditStaffPassword] = useState('');
+  const [editStaffBranchId, setEditStaffBranchId] = useState('');
+
   // Trigger loads when token, tab, or selected branch changes
   useEffect(() => {
     if (token) {
@@ -124,6 +143,8 @@ export default function App() {
       fetchMenu();
     } else if (activeTab === 'branches') {
       fetchBranches(token || '');
+    } else if (activeTab === 'staff') {
+      fetchStaffList();
     }
   };
 
@@ -260,6 +281,114 @@ export default function App() {
         fetchBranches(token || '');
       } else {
         alert(data.error?.message || 'Deletion failed.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const fetchStaffList = async () => {
+    try {
+      const url = staffProfile?.role === 'admin' && selectedBranchId
+        ? `${API_BASE}/staff?branchId=${selectedBranchId}`
+        : `${API_BASE}/staff`;
+      const res = await fetch(url, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setStaffList(data.staff || []);
+      }
+    } catch (err) {
+      console.error('Error fetching staff list:', err);
+    }
+  };
+
+  const handleAddStaffSubmit = async () => {
+    if (!newStaffName || !newStaffRole || !newStaffPin) {
+      alert('Name, Role, and PIN are required.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/staff`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          name: newStaffName,
+          role: newStaffRole,
+          pin: newStaffPin,
+          email: newStaffEmail || null,
+          password: newStaffPassword || null,
+          branchId: staffProfile?.role === 'admin' ? (newStaffBranchId || selectedBranchId) : staffProfile?.branch_id,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Employee hired successfully!');
+        setIsAddingStaff(false);
+        setNewStaffName('');
+        setNewStaffPin('');
+        setNewStaffEmail('');
+        setNewStaffPassword('');
+        fetchStaffList();
+      } else {
+        alert(data.error?.message || 'Failed to hire employee.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleEditStaffSubmit = async () => {
+    if (!isEditingStaff) return;
+    try {
+      const res = await fetch(`${API_BASE}/staff/${isEditingStaff.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          name: editStaffName,
+          role: editStaffRole,
+          pin: editStaffPin || undefined,
+          email: editStaffEmail || null,
+          password: editStaffPassword || undefined,
+          branchId: staffProfile?.role === 'admin' ? editStaffBranchId : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Employee details updated!');
+        setIsEditingStaff(null);
+        fetchStaffList();
+      } else {
+        alert(data.error?.message || 'Failed to update employee.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleDeleteStaff = async (id: string) => {
+    if (!confirm('Are you sure you want to terminate this employee?')) return;
+    try {
+      const res = await fetch(`${API_BASE}/staff/${id}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Employee terminated.');
+        fetchStaffList();
+      } else {
+        alert(data.error?.message || 'Failed to terminate employee.');
       }
     } catch (err) {
       console.error(err);
@@ -605,33 +734,51 @@ export default function App() {
             >
               Audit Logs
             </Button>
+            {staffProfile?.role === 'admin' && (
+              <Button
+                onClick={() => setActiveTab('menu')}
+                variant={activeTab === 'menu' ? 'accent' : 'neutral'}
+                style={{
+                  justifyContent: 'flex-start',
+                  padding: '12px 16px',
+                  borderRadius: '12px',
+                  fontSize: '15px',
+                  borderLeft: activeTab === 'menu' ? '4px solid #FFFFFF' : '4px solid transparent',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                Menu Options
+              </Button>
+            )}
+            {staffProfile?.role === 'admin' && (
+              <Button
+                onClick={() => setActiveTab('branches')}
+                variant={activeTab === 'branches' ? 'accent' : 'neutral'}
+                style={{
+                  justifyContent: 'flex-start',
+                  padding: '12px 16px',
+                  borderRadius: '12px',
+                  fontSize: '15px',
+                  borderLeft: activeTab === 'branches' ? '4px solid #FFFFFF' : '4px solid transparent',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                Locations
+              </Button>
+            )}
             <Button
-              onClick={() => setActiveTab('menu')}
-              variant={activeTab === 'menu' ? 'accent' : 'neutral'}
+              onClick={() => setActiveTab('staff')}
+              variant={activeTab === 'staff' ? 'accent' : 'neutral'}
               style={{
                 justifyContent: 'flex-start',
                 padding: '12px 16px',
                 borderRadius: '12px',
                 fontSize: '15px',
-                borderLeft: activeTab === 'menu' ? '4px solid #FFFFFF' : '4px solid transparent',
+                borderLeft: activeTab === 'staff' ? '4px solid #FFFFFF' : '4px solid transparent',
                 transition: 'all 0.2s ease'
               }}
             >
-              Menu Options
-            </Button>
-            <Button
-              onClick={() => setActiveTab('branches')}
-              variant={activeTab === 'branches' ? 'accent' : 'neutral'}
-              style={{
-                justifyContent: 'flex-start',
-                padding: '12px 16px',
-                borderRadius: '12px',
-                fontSize: '15px',
-                borderLeft: activeTab === 'branches' ? '4px solid #FFFFFF' : '4px solid transparent',
-                transition: 'all 0.2s ease'
-              }}
-            >
-              Locations
+              Employees
             </Button>
           </nav>
         </div>
@@ -951,6 +1098,133 @@ export default function App() {
               </div>
             </Card>
           )}
+
+          {/* TAB 6: BRANCHES MANAGEMENT */}
+          {activeTab === 'branches' && staffProfile?.role === 'admin' && (
+            <Card style={{ padding: '24px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Locations (Branches) Management</h3>
+                <div style={{ display: 'flex', gap: '12px' }}>
+                  <Button onClick={() => setIsAddingBranch(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Add Location</Button>
+                  <Button onClick={() => fetchBranches(token || '')} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
+                </div>
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '2px solid var(--shadow-dark)', color: 'var(--text-secondary)', height: '40px' }}>
+                      <th>Branch Name</th>
+                      <th>Address</th>
+                      <th>Timezone</th>
+                      <th>Currency</th>
+                      <th>Locale</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {branches.map((b) => (
+                      <tr key={b.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)' }}>
+                        <td style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>{b.name}</td>
+                        <td>{b.address}</td>
+                        <td>{b.timezone}</td>
+                        <td>{b.currency}</td>
+                        <td>{b.locale}</td>
+                        <td>
+                          <div style={{ display: 'flex', gap: '8px' }}>
+                            <Button
+                              onClick={() => {
+                                setIsEditingBranch(b);
+                                setEditBranchName(b.name);
+                                setEditBranchAddress(b.address);
+                                setEditBranchTimezone(b.timezone);
+                                setEditBranchCurrency(b.currency);
+                                setEditBranchLocale(b.locale);
+                              }}
+                              variant="neutral"
+                              style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                            >
+                              Edit
+                            </Button>
+                            <Button
+                              onClick={() => handleDeleteBranch(b.id)}
+                              variant="destructive"
+                              style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                            >
+                              Delete
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+
+          {/* TAB 7: EMPLOYEES MANAGEMENT */}
+          {activeTab === 'staff' && (
+            <Card style={{ padding: '24px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                <h3 style={{ fontSize: '18px', fontWeight: 700 }}>
+                  Employees Management ({staffProfile?.role === 'admin' ? 'Global' : staffProfile?.branch_name || 'Home Branch'})
+                </h3>
+                <div style={{ display: 'flex', gap: '12px' }}>
+                  <Button onClick={() => setIsAddingStaff(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Add Employee</Button>
+                  <Button onClick={fetchStaffList} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
+                </div>
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '2px solid var(--shadow-dark)', color: 'var(--text-secondary)', height: '40px' }}>
+                      <th>Name</th>
+                      <th>Role</th>
+                      <th>Email Login</th>
+                      {staffProfile?.role === 'admin' && <th>Assigned Location</th>}
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {staffList.map((s) => (
+                      <tr key={s.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)' }}>
+                        <td style={{ fontWeight: 600 }}>{s.name}</td>
+                        <td style={{ textTransform: 'capitalize', fontWeight: 600, color: 'var(--accent-primary)' }}>{s.role}</td>
+                        <td>{s.email || 'PIN Only'}</td>
+                        {staffProfile?.role === 'admin' && <td>{s.branch?.name || 'HQ / None'}</td>}
+                        <td>
+                          <div style={{ display: 'flex', gap: '8px' }}>
+                            <Button
+                              onClick={() => {
+                                setIsEditingStaff(s);
+                                setEditStaffName(s.name);
+                                setEditStaffRole(s.role);
+                                setEditStaffEmail(s.email || '');
+                                setEditStaffPin('');
+                                setEditStaffPassword('');
+                                setEditStaffBranchId(s.branch_id);
+                              }}
+                              variant="neutral"
+                              style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                            >
+                              Edit
+                            </Button>
+                            <Button
+                              onClick={() => handleDeleteStaff(s.id)}
+                              variant="destructive"
+                              style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                            >
+                              Terminate
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
         </div>
       </div>
 
@@ -1124,6 +1398,288 @@ export default function App() {
 
           <Button variant="accent" onClick={handleAddMenuItemSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Create Menu Item
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Add Location Modal */}
+      <Modal
+        isOpen={isAddingBranch}
+        onClose={() => setIsAddingBranch(false)}
+        title="Add Store Location"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Location Name"
+            value={newBranchName}
+            onChange={(e) => setNewBranchName(e.target.value)}
+            placeholder="e.g. Back Bay Café"
+          />
+          <Input
+            label="Address"
+            value={newBranchAddress}
+            onChange={(e) => setNewBranchAddress(e.target.value)}
+            placeholder="e.g. 456 Boylston St"
+          />
+          <Input
+            label="Timezone"
+            value={newBranchTimezone}
+            onChange={(e) => setNewBranchTimezone(e.target.value)}
+            placeholder="e.g. America/New_York"
+          />
+          <Input
+            label="Currency"
+            value={newBranchCurrency}
+            onChange={(e) => setNewBranchCurrency(e.target.value)}
+            placeholder="e.g. USD"
+          />
+          <Input
+            label="Locale"
+            value={newBranchLocale}
+            onChange={(e) => setNewBranchLocale(e.target.value)}
+            placeholder="e.g. en-US"
+          />
+          <Button variant="accent" onClick={handleAddBranchSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Create Location
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Edit Location Modal */}
+      <Modal
+        isOpen={!!isEditingBranch}
+        onClose={() => setIsEditingBranch(null)}
+        title="Edit Store Location"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Location Name"
+            value={editBranchName}
+            onChange={(e) => setEditBranchName(e.target.value)}
+            placeholder="e.g. Uptown Coffee Hub"
+          />
+          <Input
+            label="Address"
+            value={editBranchAddress}
+            onChange={(e) => setEditBranchAddress(e.target.value)}
+            placeholder="e.g. 123 Main St"
+          />
+          <Input
+            label="Timezone"
+            value={editBranchTimezone}
+            onChange={(e) => setEditBranchTimezone(e.target.value)}
+            placeholder="e.g. America/New_York"
+          />
+          <Input
+            label="Currency"
+            value={editBranchCurrency}
+            onChange={(e) => setEditBranchCurrency(e.target.value)}
+            placeholder="e.g. USD"
+          />
+          <Input
+            label="Locale"
+            value={editBranchLocale}
+            onChange={(e) => setEditBranchLocale(e.target.value)}
+            placeholder="e.g. en-US"
+          />
+          <Button variant="accent" onClick={handleEditBranchSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Save Changes
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Add Employee Modal */}
+      <Modal
+        isOpen={isAddingStaff}
+        onClose={() => setIsAddingStaff(false)}
+        title="Hire Employee"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Employee Name"
+            value={newStaffName}
+            onChange={(e) => setNewStaffName(e.target.value)}
+            placeholder="e.g. David Barista"
+          />
+
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Role</label>
+            <select
+              value={newStaffRole}
+              onChange={(e) => setNewStaffRole(e.target.value)}
+              style={{
+                width: '100%',
+                height: '44px',
+                borderRadius: '12px',
+                padding: '0 12px',
+                border: 'none',
+                backgroundColor: 'var(--bg-base)',
+                color: 'var(--text-primary)',
+                boxShadow: 'inset var(--shadow-dark)',
+                fontSize: '14px',
+                outline: 'none'
+              }}
+            >
+              {(staffProfile?.role === 'admin'
+                ? ['cashier', 'barista', 'kitchen', 'supervisor', 'manager', 'admin']
+                : ['cashier', 'barista', 'kitchen', 'supervisor']
+              ).map(r => (
+                <option key={r} value={r}>{r}</option>
+              ))}
+            </select>
+          </div>
+
+          <Input
+            label="4-Digit PIN (for registers)"
+            type="password"
+            maxLength={4}
+            value={newStaffPin}
+            onChange={(e) => setNewStaffPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+            placeholder="e.g. 1234"
+          />
+
+          <Input
+            label="Email Address (Optional, for Dashboard login)"
+            type="email"
+            value={newStaffEmail}
+            onChange={(e) => setNewStaffEmail(e.target.value)}
+            placeholder="e.g. david@cafeos.com"
+          />
+
+          <Input
+            label="Dashboard Password (Optional)"
+            type="password"
+            value={newStaffPassword}
+            onChange={(e) => setNewStaffPassword(e.target.value)}
+            placeholder="e.g. securepwd123"
+          />
+
+          {staffProfile?.role === 'admin' && branches.length > 0 && (
+            <div>
+              <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Assigned Location</label>
+              <select
+                value={newStaffBranchId || selectedBranchId}
+                onChange={(e) => setNewStaffBranchId(e.target.value)}
+                style={{
+                  width: '100%',
+                  height: '44px',
+                  borderRadius: '12px',
+                  padding: '0 12px',
+                  border: 'none',
+                  backgroundColor: 'var(--bg-base)',
+                  color: 'var(--text-primary)',
+                  boxShadow: 'inset var(--shadow-dark)',
+                  fontSize: '14px',
+                  outline: 'none'
+                }}
+              >
+                {branches.map(b => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <Button variant="accent" onClick={handleAddStaffSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Hire Employee
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Edit Employee Modal */}
+      <Modal
+        isOpen={!!isEditingStaff}
+        onClose={() => setIsEditingStaff(null)}
+        title="Edit Employee Details"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Employee Name"
+            value={editStaffName}
+            onChange={(e) => setEditStaffName(e.target.value)}
+            placeholder="e.g. David Barista"
+          />
+
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Role</label>
+            <select
+              value={editStaffRole}
+              onChange={(e) => setEditStaffRole(e.target.value)}
+              style={{
+                width: '100%',
+                height: '44px',
+                borderRadius: '12px',
+                padding: '0 12px',
+                border: 'none',
+                backgroundColor: 'var(--bg-base)',
+                color: 'var(--text-primary)',
+                boxShadow: 'inset var(--shadow-dark)',
+                fontSize: '14px',
+                outline: 'none'
+              }}
+            >
+              {(staffProfile?.role === 'admin'
+                ? ['cashier', 'barista', 'kitchen', 'supervisor', 'manager', 'admin']
+                : ['cashier', 'barista', 'kitchen', 'supervisor']
+              ).map(r => (
+                <option key={r} value={r}>{r}</option>
+              ))}
+            </select>
+          </div>
+
+          <Input
+            label="Update Register PIN (Leave blank to keep current)"
+            type="password"
+            maxLength={4}
+            value={editStaffPin}
+            onChange={(e) => setEditStaffPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+            placeholder="New 4-digit PIN"
+          />
+
+          <Input
+            label="Email Address"
+            type="email"
+            value={editStaffEmail}
+            onChange={(e) => setEditStaffEmail(e.target.value)}
+            placeholder="david@cafeos.com"
+          />
+
+          <Input
+            label="Update Dashboard Password (Leave blank to keep current)"
+            type="password"
+            value={editStaffPassword}
+            onChange={(e) => setEditStaffPassword(e.target.value)}
+            placeholder="New dashboard password"
+          />
+
+          {staffProfile?.role === 'admin' && branches.length > 0 && (
+            <div>
+              <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Assigned Location</label>
+              <select
+                value={editStaffBranchId}
+                onChange={(e) => setEditStaffBranchId(e.target.value)}
+                style={{
+                  width: '100%',
+                  height: '44px',
+                  borderRadius: '12px',
+                  padding: '0 12px',
+                  border: 'none',
+                  backgroundColor: 'var(--bg-base)',
+                  color: 'var(--text-primary)',
+                  boxShadow: 'inset var(--shadow-dark)',
+                  fontSize: '14px',
+                  outline: 'none'
+                }}
+              >
+                {branches.map(b => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <Button variant="accent" onClick={handleEditStaffSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Save Changes
           </Button>
         </div>
       </Modal>
