@@ -9,7 +9,7 @@ import { orderRouter } from './modules/order/order.controller';
 import { inventoryRouter } from './modules/inventory/inventory.controller';
 import { paymentRouter } from './modules/payment/payment.controller';
 import { reportingRouter } from './modules/reporting/reporting.controller';
-import { authenticate, AuthenticatedRequest } from './shared/auth';
+import { authenticate, requirePermission, AuthenticatedRequest } from './shared/auth';
 import { writeAuditLog } from './shared/audit-logger';
 
 const app = express();
@@ -82,7 +82,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // 5. Create Menu Item
-app.post('/api/menu/items', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/menu/items', authenticate, requirePermission('menu:edit'), async (req: AuthenticatedRequest, res: Response) => {
   const { category_id, name, base_price_minor, station } = req.body;
   if (!category_id || !name || base_price_minor === undefined || !station) {
     return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'category_id, name, base_price_minor, and station are required.' } });
@@ -124,7 +124,7 @@ app.post('/api/menu/items', authenticate, async (req: AuthenticatedRequest, res:
 });
 
 // 6. Soft Delete (Archive) Menu Item
-app.delete('/api/menu/items/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+app.delete('/api/menu/items/:id', authenticate, requirePermission('menu:edit'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   try {
     const item = await prisma.menuItem.update({
@@ -149,7 +149,7 @@ app.delete('/api/menu/items/:id', authenticate, async (req: AuthenticatedRequest
 });
 
 // 7. Restore (Unarchive) Menu Item
-app.post('/api/menu/items/:id/restore', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/menu/items/:id/restore', authenticate, requirePermission('menu:edit'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   try {
     const item = await prisma.menuItem.update({
@@ -187,7 +187,7 @@ app.get('/api/branches', authenticate, async (req: AuthenticatedRequest, res: Re
 });
 
 // 9. Create Branch
-app.post('/api/branches', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/branches', authenticate, requirePermission('staff:manage'), async (req: AuthenticatedRequest, res: Response) => {
   const { name, address, timezone, currency, locale } = req.body;
   if (!name || !address) {
     return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'Name and address are required.' } });
@@ -239,7 +239,7 @@ app.post('/api/branches', authenticate, async (req: AuthenticatedRequest, res: R
 });
 
 // 10. Update Branch
-app.put('/api/branches/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+app.put('/api/branches/:id', authenticate, requirePermission('staff:manage'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const { name, address, timezone, currency, locale } = req.body;
   try {
@@ -255,7 +255,7 @@ app.put('/api/branches/:id', authenticate, async (req: AuthenticatedRequest, res
 });
 
 // 11. Delete Branch
-app.delete('/api/branches/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+app.delete('/api/branches/:id', authenticate, requirePermission('staff:manage'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   try {
     const ordersCount = await prisma.order.count({ where: { branch_id: id } });
