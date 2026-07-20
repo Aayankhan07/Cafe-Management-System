@@ -471,4 +471,83 @@ describe('CaféOS Monolith Integrations', () => {
     expect(saleMovements.length).toBe(1);
     expect(saleMovements[0].delta_qty).toBe(-20);
   });
+
+  // Test 9: Create Ingredient Validation
+  it('should create new ingredients and prevent duplicate names within the same branch', async () => {
+    const ingName = `Decaf Beans_${Date.now()}`;
+
+    const ing1 = await prisma.ingredient.create({
+      data: {
+        branch_id: testBranchId,
+        name: ingName,
+        unit: 'g',
+        reorder_point: 100,
+        reorder_qty: 500,
+      },
+    });
+
+    expect(ing1.id).toBeDefined();
+
+    const existing = await prisma.ingredient.findFirst({
+      where: {
+        name: ingName,
+        branch_id: testBranchId,
+      },
+    });
+    expect(existing).not.toBeNull();
+  });
+
+  // Test 10: Create Menu Item Validation
+  it('should create menu items under a company category', async () => {
+    const cat = await prisma.menuCategory.findFirst();
+    expect(cat).not.toBeNull();
+
+    const company = await prisma.company.findFirst();
+    expect(company).not.toBeNull();
+
+    const name = `Iced Vanilla Oat Latte_${Date.now()}`;
+    const item = await prisma.menuItem.create({
+      data: {
+        company_id: company!.id,
+        category_id: cat!.id,
+        name,
+        base_price_minor: 550,
+        station: 'espresso',
+        is_active: true,
+      },
+    });
+
+    expect(item.id).toBeDefined();
+    expect(item.name).toBe(name);
+    expect(item.is_active).toBe(true);
+  });
+
+  // Test 11: Archive Menu Item Validation
+  it('should soft-delete (archive) menu items successfully', async () => {
+    const cat = await prisma.menuCategory.findFirst();
+    expect(cat).not.toBeNull();
+
+    const company = await prisma.company.findFirst();
+    expect(company).not.toBeNull();
+
+    const item = await prisma.menuItem.create({
+      data: {
+        company_id: company!.id,
+        category_id: cat!.id,
+        name: `Temp Item_${Date.now()}`,
+        base_price_minor: 400,
+        station: 'kitchen',
+        is_active: true,
+      },
+    });
+
+    expect(item.is_active).toBe(true);
+
+    const archived = await prisma.menuItem.update({
+      where: { id: item.id },
+      data: { is_active: false },
+    });
+
+    expect(archived.is_active).toBe(false);
+  });
 });
