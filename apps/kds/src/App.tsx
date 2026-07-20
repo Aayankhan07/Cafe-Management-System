@@ -221,8 +221,36 @@ export default function App() {
           <Badge type={wsConnected ? 'success' : 'error'} label={wsConnected ? 'Live Connection' : 'Sync Offline'} />
         </div>
 
-        {/* Station Selectors */}
-        <div style={{ display: 'flex', gap: '12px' }}>
+        {/* Branch & Station Selectors */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
+          {branches.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <span style={{ fontSize: '14px', fontWeight: 600, color: '#A6ABB5' }}>Location:</span>
+              <select
+                value={selectedBranchId}
+                onChange={(e) => setSelectedBranchId(e.target.value)}
+                style={{
+                  padding: '8px 16px',
+                  borderRadius: '12px',
+                  backgroundColor: '#363B46',
+                  color: '#EDEFF3',
+                  border: '1px solid #1E2127',
+                  fontSize: '14px',
+                  fontWeight: 600,
+                  outline: 'none',
+                  cursor: 'pointer'
+                }}
+              >
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: '12px' }}>
           {['all', 'kitchen', 'espresso'].map((station) => (
             <Button
               key={station}
@@ -240,6 +268,7 @@ export default function App() {
               {station === 'all' ? 'All Stations' : station.toUpperCase()}
             </Button>
           ))}
+          </div>
         </div>
 
         <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
