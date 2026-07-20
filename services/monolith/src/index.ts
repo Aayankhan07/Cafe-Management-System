@@ -173,6 +173,19 @@ app.post('/api/menu/items/:id/restore', authenticate, async (req: AuthenticatedR
   }
 });
 
+// 8. Get All Branches
+app.get('/api/branches', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const branches = await prisma.branch.findMany({
+      orderBy: { name: 'asc' },
+    });
+    res.json({ branches });
+  } catch (err) {
+    console.error('Fetch branches error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to fetch branches.' } });
+  }
+});
+
 // Create HTTP and WebSocket server
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
