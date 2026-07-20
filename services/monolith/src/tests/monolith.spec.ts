@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as bcrypt from 'bcryptjs';
 import { prisma } from '../shared/db';
 import { eventBus } from '../shared/event-bus';
@@ -97,6 +97,109 @@ beforeAll(async () => {
       unit: 'g',
     },
   });
+});
+
+afterAll(async () => {
+  // Clean up all seeded test entities to avoid development DB pollution!
+  if (testBranchId) {
+    // 1. Delete Payments
+    await prisma.payment.deleteMany({
+      where: { order: { branch_id: testBranchId } }
+    });
+    
+    // 2. Delete Order Items
+    await prisma.orderItem.deleteMany({
+      where: { order: { branch_id: testBranchId } }
+    });
+    
+    // 3. Delete Orders
+    await prisma.order.deleteMany({
+      where: { branch_id: testBranchId }
+    });
+
+    // 4. Delete Shifts
+    await prisma.shift.deleteMany({
+      where: { OR: [ { staff_id: testStaffId }, { terminal: { branch_id: testBranchId } } ] }
+    });
+
+    // 5. Delete Till Sessions
+    await prisma.tillSession.deleteMany({
+      where: { terminal: { branch_id: testBranchId } }
+    });
+
+    // 6. Delete Terminals
+    await prisma.terminal.deleteMany({
+      where: { branch_id: testBranchId }
+    });
+
+    // 7. Delete Stock Movements
+    await prisma.stockMovement.deleteMany({
+      where: { branch_id: testBranchId }
+    });
+
+    // 8. Delete Recipes for testMenuItem or testIngredient
+    if (testMenuItemId) {
+      await prisma.recipe.deleteMany({ where: { menu_item_id: testMenuItemId } });
+    }
+    if (testIngredientId) {
+      await prisma.recipe.deleteMany({ where: { ingredient_id: testIngredientId } });
+    }
+
+    // 9. Delete Ingredients
+    await prisma.ingredient.deleteMany({
+      where: { branch_id: testBranchId }
+    });
+
+    // 10. Delete Staff
+    await prisma.staff.deleteMany({
+      where: { branch_id: testBranchId }
+    });
+
+    // 11. Delete Tables
+    await prisma.table.deleteMany({
+      where: { branch_id: testBranchId }
+    });
+
+    // 12. Delete Branch
+    await prisma.branch.delete({
+      where: { id: testBranchId }
+    });
+  }
+
+  // Delete MenuItem if created
+  if (testMenuItemId) {
+    await prisma.orderItem.deleteMany({ where: { menu_item_id: testMenuItemId } });
+    await prisma.menuItem.deleteMany({ where: { id: testMenuItemId } });
+  }
+
+  // Delete Test Company, Region and Categories
+  const company = await prisma.company.findFirst({ where: { name: 'Test Company' } });
+  if (company) {
+    const regions = await prisma.region.findMany({ where: { company_id: company.id } });
+    const regionIds = regions.map(r => r.id);
+    
+    const branches = await prisma.branch.findMany({ where: { region_id: { in: regionIds } } });
+    const branchIds = branches.map(b => b.id);
+    
+    if (branchIds.length > 0) {
+      await prisma.payment.deleteMany({ where: { order: { branch_id: { in: branchIds } } } });
+      await prisma.orderItem.deleteMany({ where: { order: { branch_id: { in: branchIds } } } });
+      await prisma.order.deleteMany({ where: { branch_id: { in: branchIds } } });
+      await prisma.shift.deleteMany({ where: { OR: [ { staff: { branch_id: { in: branchIds } } }, { terminal: { branch_id: { in: branchIds } } } ] } });
+      await prisma.tillSession.deleteMany({ where: { terminal: { branch_id: { in: branchIds } } } });
+      await prisma.terminal.deleteMany({ where: { branch_id: { in: branchIds } } });
+      await prisma.stockMovement.deleteMany({ where: { branch_id: { in: branchIds } } });
+      await prisma.recipe.deleteMany({ where: { ingredient: { branch_id: { in: branchIds } } } });
+      await prisma.ingredient.deleteMany({ where: { branch_id: { in: branchIds } } });
+      await prisma.staff.deleteMany({ where: { branch_id: { in: branchIds } } });
+      await prisma.table.deleteMany({ where: { branch_id: { in: branchIds } } });
+      await prisma.branch.deleteMany({ where: { id: { in: branchIds } } });
+    }
+
+    await prisma.region.deleteMany({ where: { company_id: company.id } });
+    await prisma.menuCategory.deleteMany({ where: { company_id: company.id } });
+    await prisma.company.delete({ where: { id: company.id } });
+  }
 });
 
 describe('CaféOS Monolith Integrations', () => {
@@ -580,5 +683,82 @@ describe('CaféOS Monolith Integrations', () => {
     // Verify that the ingredients belong to different branches
     expect(ing1[0].branch_id).toBe(b1!.id);
     expect(ing2[0].branch_id).toBe(b2!.id);
+  });
+
+  // Test 14: Staff List Scope Check
+  it('should list employees belonging to a specific branch', async () => {
+    const branches = await prisma.branch.findMany();
+    const b1 = branches[0];
+    const b2 = branches[1];
+
+    const staffB1 = await prisma.staff.findMany({ where: { branch_id: b1.id, employment_status: 'active' } });
+    const staffB2 = await prisma.staff.findMany({ where: { branch_id: b2.id, employment_status: 'active' } });
+
+    expect(staffB1.length).toBeGreaterThan(0);
+    expect(staffB2.length).toBeGreaterThan(0);
+    expect(staffB1[0].branch_id).toBe(b1.id);
+    expect(staffB2[0].branch_id).toBe(b2.id);
+  });
+
+  // Test 15: Dynamic Recipe Stock Deduction Mapping
+  it('should deduct ingredients from the order branch even if the recipe points to a default branch ingredient ID', async () => {
+    const branches = await prisma.branch.findMany();
+    const b1 = branches.find(b => b.name === 'Downtown Main St.');
+    const b2 = branches.find(b => b.name === 'Uptown Coffee Hub');
+    expect(b1).toBeDefined();
+    expect(b2).toBeDefined();
+
+    // Find the Uptown matching test ingredient
+    const testIngredientUptown = await prisma.ingredient.findFirst({
+      where: { branch_id: b2!.id, name: 'Espresso Roast Beans' },
+    });
+    expect(testIngredientUptown).toBeDefined();
+
+    // Check initial stock at Uptown
+    const aggBefore = await prisma.stockMovement.aggregate({
+      _sum: { delta_qty: true },
+      where: { ingredient_id: testIngredientUptown!.id },
+    });
+    const stockBeforeUptown = aggBefore._sum.delta_qty ?? 0;
+
+    // We will emit status change event with branchId = b2.id (Uptown),
+    // but menuItem has a recipe pointing to b1.id (Downtown) ingredient!
+    const menuItem = await prisma.menuItem.findFirst({
+      where: { name: 'Espresso (Double Shot)' }
+    });
+    expect(menuItem).toBeDefined();
+
+    const staffUptown = await prisma.staff.findFirst({
+      where: { branch_id: b2!.id, role: 'cashier' }
+    });
+    expect(staffUptown).toBeDefined();
+
+    const eventPayload = {
+      orderId: 'uptown-order-id',
+      branchId: b2!.id,
+      itemId: `item_uptown_${Date.now()}`,
+      menuItemId: menuItem!.id,
+      quantity: 2, // 2 items = 2 * 18g = 36g beans
+      recipeVersionSnapshot: 1,
+      modifiersSnapshot: '[]',
+      status: 'in_progress',
+      staffId: staffUptown!.id,
+    };
+
+    // Emit event that inventory controller listens to
+    eventBus.publish('order.item.status_changed', eventPayload);
+
+    // Wait for the async queue and database write to resolve
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    // Check stock after at Uptown
+    const aggAfter = await prisma.stockMovement.aggregate({
+      _sum: { delta_qty: true },
+      where: { ingredient_id: testIngredientUptown!.id },
+    });
+    const stockAfterUptown = aggAfter._sum.delta_qty ?? 0;
+
+    // Deduct quantity should be exactly 36g (2 * 18g double espresso) from the Uptown ingredient!
+    expect(stockBeforeUptown - stockAfterUptown).toBe(36);
   });
 });
