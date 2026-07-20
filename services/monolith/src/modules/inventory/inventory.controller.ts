@@ -1,0 +1,289 @@
+import { Router, Response } from 'express';
+import { prisma } from '../../shared/db';
+import { authenticate, requirePermission, requireManagerApproval, AuthenticatedRequest } from '../../shared/auth';
+import { writeAuditLog } from '../../shared/audit-logger';
+import { eventBus } from '../../shared/event-bus';
+
+export const inventoryRouter = Router();
+
+// Helper to calculate current stock for an ingredient
+export async function getIngredientStock(ingredientId: string): Promise<number> {
+  const agg = await prisma.stockMovement.aggregate({
+    _sum: { delta_qty: true },
+    where: { ingredient_id: ingredientId },
+  });
+  return agg._sum.delta_qty ?? 0;
+}
+
+// Subscribe to KDS order item status changes to deduct stock when prep starts
+eventBus.subscribe('order.item.status_changed', async (payload: {
+  orderId: string;
+  branchId: string;
+  itemId: string;
+  menuItemId: string;
+  quantity: number;
+  recipeVersionSnapshot: number;
+  modifiersSnapshot: string;
+  status: string;
+  staffId: string;
+}) => {
+  // We only deduct inventory when the item enters 'in_progress' (IN_PREPARATION)
+  if (payload.status !== 'in_progress') return;
+
+  console.log(`[Inventory] Processing stock deduction for OrderItem ${payload.itemId} (${payload.quantity}x menu item ${payload.menuItemId})`);
+
+  try {
+    // Check if we have already deducted for this order item to ensure idempotency
+    const existingDeductions = await prisma.stockMovement.findFirst({
+      where: {
+        reference_id: payload.itemId,
+        reason: 'sale',
+      },
+    });
+
+    if (existingDeductions) {
+      console.log(`[Inventory] Stock already deducted for OrderItem ${payload.itemId}. Skipping.`);
+      return;
+    }
+
+    // Resolve recipe BOM
+    const recipeLines = await prisma.recipe.findMany({
+      where: {
+        menu_item_id: payload.menuItemId,
+        version: payload.recipeVersionSnapshot,
+      },
+      include: { ingredient: true },
+    });
+
+    let modifiers: any[] = [];
+    try {
+      modifiers = JSON.parse(payload.modifiersSnapshot);
+    } catch {}
+
+    const hasAlternativeMilk = modifiers.some(m => m.name.includes('Milk') && !m.name.includes('Whole'));
+    const isOatMilkSelected = modifiers.some(m => m.name.includes('Oat Milk'));
+    const isAlmondMilkSelected = modifiers.some(m => m.name.includes('Almond Milk'));
+
+    // Deduct stock per ingredient in recipe
+    for (const line of recipeLines) {
+      let finalQty = line.qty;
+
+      // Domain logic override: if customer chose Oat/Almond Milk, replace Whole Milk deduction
+      if (line.ingredient.name === 'Whole Milk' && hasAlternativeMilk) {
+        // Skip whole milk deduction
+        continue;
+      }
+
+      // Calculate absolute stock deduction quantity
+      const totalDeduction = finalQty * payload.quantity;
+
+      // Append ledger StockMovement entry (negative delta)
+      const movement = await prisma.stockMovement.create({
+        data: {
+          branch_id: payload.branchId,
+          ingredient_id: line.ingredient_id,
+          delta_qty: -totalDeduction,
+          reason: 'sale',
+          reference_id: payload.itemId,
+          created_by: payload.staffId,
+        },
+      });
+
+      // Recalculate current stock to check alerts
+      const currentStock = await getIngredientStock(line.ingredient_id);
+
+      // Low Stock Alert
+      if (currentStock < line.ingredient.reorder_point) {
+        eventBus.publish('inventory.low_stock', {
+          branchId: payload.branchId,
+          ingredientId: line.ingredient_id,
+          name: line.ingredient.name,
+          currentStock,
+          reorderPoint: line.ingredient.reorder_point,
+        });
+      }
+
+      // Negative Stock Oversell Risk Alert
+      if (currentStock < 0) {
+        eventBus.publish('inventory.oversell_risk', {
+          branchId: payload.branchId,
+          ingredientId: line.ingredient_id,
+          name: line.ingredient.name,
+          currentStock,
+        });
+      }
+    }
+
+    // If alternative milk was chosen, deduct the alternative milk ingredient directly
+    if (hasAlternativeMilk) {
+      let altMilkName = isOatMilkSelected ? 'Oat Milk' : 'Almond Milk';
+      const altMilkIng = await prisma.ingredient.findFirst({
+        where: { name: altMilkName, branch_id: payload.branchId },
+      });
+
+      if (altMilkIng) {
+        // Deduct 200ml per latte/cappuccino
+        const milkDeduction = 200 * payload.quantity;
+        await prisma.stockMovement.create({
+          data: {
+            branch_id: payload.branchId,
+            ingredient_id: altMilkIng.id,
+            delta_qty: -milkDeduction,
+            reason: 'sale',
+            reference_id: payload.itemId,
+            created_by: payload.staffId,
+          },
+        });
+
+        const currentStock = await getIngredientStock(altMilkIng.id);
+        if (currentStock < altMilkIng.reorder_point) {
+          eventBus.publish('inventory.low_stock', {
+            branchId: payload.branchId,
+            ingredientId: altMilkIng.id,
+            name: altMilkIng.name,
+            currentStock,
+            reorderPoint: altMilkIng.reorder_point,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`[Inventory] Failed stock deduction for item ${payload.itemId}:`, err);
+  }
+});
+
+// 1. List Ingredients and Stocks (Deductions derived on read)
+inventoryRouter.get('/ingredients', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const branchId = req.staff!.branch_id;
+
+  try {
+    const ingredients = await prisma.ingredient.findMany({
+      where: { branch_id: branchId },
+    });
+
+    const result = [];
+    for (const ing of ingredients) {
+      const stock = await getIngredientStock(ing.id);
+      result.push({
+        ...ing,
+        current_stock_qty: stock,
+      });
+    }
+
+    res.json({ ingredients: result });
+  } catch (err) {
+    console.error('List ingredients error:', err);
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Failed to list ingredients.' },
+    });
+  }
+});
+
+// 2. Adjust Stock manually (e.g. receiving, spoilage waste, audit count check)
+inventoryRouter.post('/adjust', authenticate, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  const staff = req.staff!;
+  const { ingredient_id, delta_qty, reason, reference_id } = req.body;
+
+  if (!ingredient_id || delta_qty === undefined || !reason) {
+    return res.status(400).json({
+      error: { code: 'BAD_REQUEST', message: 'ingredient_id, delta_qty, and reason are required.' },
+    });
+  }
+
+  const validReasons = ['waste', 'transfer_in', 'transfer_out', 'adjustment', 'receiving'];
+  if (!validReasons.includes(reason)) {
+    return res.status(400).json({
+      error: { code: 'INVALID_REASON', message: `Reason must be one of: ${validReasons.join(', ')}` },
+    });
+  }
+
+  try {
+    const ingredient = await prisma.ingredient.findUnique({
+      where: { id: ingredient_id },
+    });
+
+    if (!ingredient || ingredient.branch_id !== staff.branch_id) {
+      return res.status(404).json({
+        error: { code: 'INGREDIENT_NOT_FOUND', message: 'Ingredient not found at this branch.' },
+      });
+    }
+
+    // Enforce correct sign adjustment controls
+    const parsedQty = parseFloat(delta_qty);
+    let finalDelta = parsedQty;
+    if (reason === 'waste' || reason === 'transfer_out') {
+      finalDelta = -Math.abs(parsedQty);
+    } else if (reason === 'receiving' || reason === 'transfer_in') {
+      finalDelta = Math.abs(parsedQty);
+    }
+
+    // Create stock movement ledger entry
+    const movement = await prisma.stockMovement.create({
+      data: {
+        branch_id: staff.branch_id,
+        ingredient_id,
+        delta_qty: finalDelta,
+        reason,
+        reference_id: reference_id || null,
+        created_by: staff.id,
+      },
+    });
+
+    await writeAuditLog({
+      actorId: staff.id,
+      action: `inventory.adjust.${reason}`,
+      entityType: 'Ingredient',
+      entityId: ingredient_id,
+      after: movement,
+    });
+
+    // Check alerts
+    const currentStock = await getIngredientStock(ingredient_id);
+    if (currentStock < ingredient.reorder_point) {
+      eventBus.publish('inventory.low_stock', {
+        branchId: staff.branch_id,
+        ingredientId: ingredient_id,
+        name: ingredient.name,
+        currentStock,
+        reorderPoint: ingredient.reorder_point,
+      });
+    }
+
+    res.json({ movement, current_stock: currentStock });
+  } catch (err) {
+    console.error('Adjust stock error:', err);
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Failed to adjust stock.' },
+    });
+  }
+});
+
+// 3. List Stock Movements ledger (Paginated)
+inventoryRouter.get('/movements', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const branchId = req.staff!.branch_id;
+  const limit = parseInt(req.query.limit as string) || 10;
+  const cursor = req.query.cursor as string;
+
+  try {
+    const movements = await prisma.stockMovement.findMany({
+      where: { branch_id: branchId },
+      take: limit,
+      skip: cursor ? 1 : 0,
+      cursor: cursor ? { id: cursor } : undefined,
+      orderBy: { created_at: 'desc' },
+      include: { ingredient: true },
+    });
+
+    const nextCursor = movements.length === limit ? movements[movements.length - 1].id : null;
+
+    res.json({
+      movements,
+      next_cursor: nextCursor,
+    });
+  } catch (err) {
+    console.error('List movements error:', err);
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Failed to list stock movements.' },
+    });
+  }
+});
