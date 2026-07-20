@@ -17,6 +17,8 @@ interface Staff {
   name: string;
   role: string;
   branch_id: string;
+  branch_name?: string;
+  terminals?: any[];
   permissions: string[];
 }
 
@@ -48,6 +50,7 @@ export default function App() {
   const [currentStaff, setCurrentStaff] = useState<Staff | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authError, setAuthError] = useState('');
+  const [activeTerminalId, setActiveTerminalId] = useState<string>('pos-terminal-01');
   const [tillSession, setTillSession] = useState<any>(null);
   const [openingFloat, setOpeningFloat] = useState('200'); // Default $200 float
 
@@ -83,11 +86,11 @@ export default function App() {
       fetchActiveTill(authToken);
       connectWebSocket();
     }
-  }, [currentStaff, authToken]);
+  }, [currentStaff, authToken, activeTerminalId]);
 
   const fetchActiveTill = async (tokenStr: string) => {
     try {
-      const res = await fetch(`${API_BASE}/staff/till/active/pos-terminal-01`, {
+      const res = await fetch(`${API_BASE}/staff/till/active/${activeTerminalId}`, {
         headers: { 'Authorization': `Bearer ${tokenStr}` },
       });
       const data = await res.json();
@@ -152,6 +155,10 @@ export default function App() {
       });
       const data = await res.json();
       if (res.ok) {
+        const posTerminal = (data.staff.terminals || []).find((t: any) => t.type === 'pos');
+        const termId = posTerminal ? posTerminal.id : 'pos-terminal-01';
+        setActiveTerminalId(termId);
+
         setCurrentStaff(data.staff);
         setAuthToken(data.token);
         setPin('');
@@ -175,7 +182,7 @@ export default function App() {
           'Authorization': `Bearer ${authToken}`
         },
         body: JSON.stringify({
-          terminal_id: 'pos-terminal-01',
+          terminal_id: activeTerminalId,
           opening_float_minor: parseInt(openingFloat) * 100
         }),
       });
@@ -307,7 +314,7 @@ export default function App() {
         body: JSON.stringify({
           table_id: null,
           order_type: type,
-          terminal_id: 'pos-terminal-01',
+          terminal_id: activeTerminalId,
         }),
       });
       const orderData = await orderRes.json();
@@ -456,10 +463,20 @@ export default function App() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', backgroundColor: 'var(--bg-base)' }}>
       {/* 1. Header */}
-      <header style={{ height: '72px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 24px', borderBottom: '1px solid var(--shadow-dark)', backgroundColor: 'var(--surface-raised)', boxShadow: 'var(--elevation-raised-sm)', zIndex: 100 }}>
+      <header style={{
+        height: '72px',
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        padding: '0 24px',
+        borderBottom: '1px solid var(--shadow-dark)',
+        backgroundColor: '#FFFFFF',
+        boxShadow: '0 2px 12px rgba(0,0,0,0.03)',
+        zIndex: 100
+      }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <span style={{ fontSize: '22px', fontWeight: 700, color: 'var(--accent-primary)' }}>CaféOS POS</span>
-          <Badge type={wsConnected ? 'success' : 'error'} label={wsConnected ? 'Live' : 'Offline'} />
+          <span style={{ fontSize: '24px', fontWeight: 800, color: 'var(--accent-primary)', fontFamily: 'var(--font-display)', letterSpacing: '-0.5px' }}>CaféOS POS</span>
+          <Badge type={wsConnected ? 'success' : 'error'} label={wsConnected ? 'Live Connection' : 'Sync Offline'} />
         </div>
 
         {/* Live warnings banner */}
@@ -470,13 +487,13 @@ export default function App() {
         )}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currentStaff.name} ({currentStaff.role})</span>
+          <span style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '15px' }}>{currentStaff.name} ({currentStaff.role}) @ {currentStaff.branch_name || 'Downtown'}</span>
           {tillSession ? (
-            <Button variant="destructive" onClick={handleCloseTill} style={{ padding: '8px 16px', fontSize: '13px' }}>Close Shift (${(tillSession.opening_float_minor / 100)})</Button>
+            <Button variant="destructive" onClick={handleCloseTill} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>Close Shift (${(tillSession.opening_float_minor / 100)})</Button>
           ) : (
-            <Button variant="accent" onClick={handleOpenTill} style={{ padding: '8px 16px', fontSize: '13px' }}>Open Shift</Button>
+            <Button variant="accent" onClick={handleOpenTill} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>Open Shift</Button>
           )}
-          <Button onClick={lockScreen} style={{ padding: '8px 16px', fontSize: '13px' }}>Lock Screen</Button>
+          <Button variant="neutral" onClick={lockScreen} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>Lock Screen</Button>
         </div>
       </header>
 
@@ -548,32 +565,82 @@ export default function App() {
         </div>
 
         {/* Right column: Cart Drawer */}
-        <div style={{ width: '420px', borderLeft: '1px solid var(--shadow-dark)', backgroundColor: 'var(--surface-raised)', display: 'flex', flexDirection: 'column' }}>
-          <div style={{ padding: '16px', borderBottom: '1px solid var(--shadow-dark)' }}>
-            <h2 style={{ fontSize: '18px', fontWeight: 700, color: 'var(--text-primary)' }}>
+        <div style={{
+          width: '420px',
+          borderLeft: '1px solid var(--shadow-dark)',
+          backgroundColor: '#FFFFFF',
+          display: 'flex',
+          flexDirection: 'column',
+          boxShadow: '-4px 0 20px rgba(0,0,0,0.02)'
+        }}>
+          <div style={{ padding: '20px 24px', borderBottom: '1px solid var(--shadow-dark)' }}>
+            <h2 style={{ fontSize: '18px', fontWeight: 800, color: 'var(--text-primary)', fontFamily: 'var(--font-display)', letterSpacing: '0.5px' }}>
               Current Ticket
             </h2>
           </div>
 
           {/* Cart list scroll area */}
-          <div style={{ flex: 1, overflowY: 'auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
             {cart.length === 0 ? (
-              <div style={{ textAlign: 'center', color: 'var(--text-secondary)', marginTop: '40px' }}>Cart is empty</div>
+              <div style={{ textAlign: 'center', color: 'var(--text-secondary)', marginTop: '40px', fontSize: '15px' }}>Cart is empty</div>
             ) : (
               cart.map((item, index) => (
-                <Card key={index} style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                    <div style={{ color: 'var(--text-primary)' }}>{item.menu_item.name}</div>
-                    <div style={{ color: 'var(--accent-primary)' }}>${((item.price_minor * item.quantity) / 100).toFixed(2)}</div>
+                <Card key={index} style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px', border: '1px solid rgba(0,0,0,0.03)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+                    <div style={{ color: 'var(--text-primary)', fontSize: '15px' }}>{item.menu_item.name}</div>
+                    <div style={{ color: 'var(--accent-primary)', fontSize: '15px' }}>${((item.price_minor * item.quantity) / 100).toFixed(2)}</div>
                   </div>
-                  <div style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+                  <div style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 500 }}>
                     Size: {item.selectedSize} | Milk: {item.selectedMilk}
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px' }}>
-                    <div style={{ display: 'flex', gap: '12px' }}>
-                      <Button onClick={() => updateCartQty(index, -1)} style={{ padding: '4px 10px', minWidth: 'auto', height: '32px', borderRadius: '8px' }}>-</Button>
-                      <span style={{ fontSize: '16px', fontWeight: 700, alignSelf: 'center' }}>{item.quantity}</span>
-                      <Button onClick={() => updateCartQty(index, 1)} style={{ padding: '4px 10px', minWidth: 'auto', height: '32px', borderRadius: '8px' }}>+</Button>
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      backgroundColor: 'var(--bg-base)',
+                      borderRadius: '12px',
+                      padding: '4px 10px',
+                      boxShadow: 'var(--elevation-pressed)',
+                      gap: '12px',
+                      height: '32px'
+                    }}>
+                      <button
+                        onClick={() => updateCartQty(index, -1)}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--text-secondary)',
+                          fontSize: '18px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          padding: '0 4px',
+                          outline: 'none',
+                          display: 'flex',
+                          alignItems: 'center'
+                        }}
+                      >
+                        –
+                      </button>
+                      <span style={{ fontSize: '14px', fontWeight: 800, color: 'var(--text-primary)', minWidth: '16px', textAlign: 'center' }}>
+                        {item.quantity}
+                      </span>
+                      <button
+                        onClick={() => updateCartQty(index, 1)}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--text-secondary)',
+                          fontSize: '18px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          padding: '0 4px',
+                          outline: 'none',
+                          display: 'flex',
+                          alignItems: 'center'
+                        }}
+                      >
+                        +
+                      </button>
                     </div>
                   </div>
                 </Card>
@@ -582,16 +649,32 @@ export default function App() {
           </div>
 
           {/* Bill summary totals */}
-          <div style={{ padding: '20px', borderTop: '1px solid var(--shadow-dark)', backgroundColor: 'var(--bg-base)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)', fontSize: '14px' }}>
+          <div style={{
+            padding: '24px',
+            borderTop: '1px solid var(--shadow-dark)',
+            backgroundColor: '#F9FAFB',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px'
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)', fontSize: '14px', fontWeight: 500 }}>
               <span>Subtotal</span>
               <span>${(cartSubtotal / 100).toFixed(2)}</span>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)', fontSize: '14px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)', fontSize: '14px', fontWeight: 500 }}>
               <span>Tax (8%)</span>
               <span>${(cartTax / 100).toFixed(2)}</span>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-primary)', fontWeight: 700, fontSize: '20px', borderTop: '1px dashed var(--shadow-dark)', paddingTop: '8px' }}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              color: 'var(--text-primary)',
+              fontWeight: 800,
+              fontSize: '20px',
+              borderTop: '1px dashed var(--shadow-dark)',
+              paddingTop: '12px',
+              fontFamily: 'var(--font-display)'
+            }}>
               <span>Total</span>
               <span>${(cartTotal / 100).toFixed(2)}</span>
             </div>
@@ -601,7 +684,16 @@ export default function App() {
               fullWidth
               disabled={cart.length === 0 || !tillSession}
               onClick={handleStartCheckout}
-              style={{ height: '56px', fontSize: '18px', fontWeight: 700, borderRadius: '16px', marginTop: '8px' }}
+              style={{
+                height: '56px',
+                fontSize: '18px',
+                fontWeight: 700,
+                borderRadius: '16px',
+                marginTop: '8px',
+                background: 'var(--accent-primary-gradient)',
+                border: 'none',
+                color: '#FFFFFF'
+              }}
             >
               {tillSession ? 'Charge / Checkout' : 'Till Session Closed'}
             </Button>
