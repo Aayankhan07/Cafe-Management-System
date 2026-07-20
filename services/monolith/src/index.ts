@@ -186,6 +186,95 @@ app.get('/api/branches', authenticate, async (req: AuthenticatedRequest, res: Re
   }
 });
 
+// 9. Create Branch
+app.post('/api/branches', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { name, address, timezone, currency, locale } = req.body;
+  if (!name || !address) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'Name and address are required.' } });
+  }
+  try {
+    const firstBranch = await prisma.branch.findFirst();
+    const companyId = firstBranch ? firstBranch.company_id : '';
+    const regionId = firstBranch ? firstBranch.region_id : '';
+
+    const newBranch = await prisma.branch.create({
+      data: {
+        company_id: companyId,
+        region_id: regionId,
+        name,
+        address,
+        timezone: timezone || 'America/New_York',
+        currency: currency || 'USD',
+        locale: locale || 'en-US',
+      },
+    });
+
+    // Auto-seed default ingredients
+    const defaultIngredients = [
+      { name: 'Espresso Roast Beans', unit: 'g', reorder_point: 3000, reorder_qty: 10000 },
+      { name: 'Drip Coffee Beans', unit: 'g', reorder_point: 2000, reorder_qty: 5000 },
+      { name: 'Whole Milk', unit: 'ml', reorder_point: 5000, reorder_qty: 10000 },
+      { name: 'Oat Milk', unit: 'ml', reorder_point: 3000, reorder_qty: 8000 },
+      { name: 'Uji Matcha Powder', unit: 'g', reorder_point: 200, reorder_qty: 500 },
+      { name: 'Frozen Chocolate Croissants', unit: 'pcs', reorder_point: 10, reorder_qty: 30 },
+      { name: 'Frozen Blueberry Muffins', unit: 'pcs', reorder_point: 10, reorder_qty: 30 },
+      { name: 'Turkey Breast Slices', unit: 'pcs', reorder_point: 15, reorder_qty: 50 },
+      { name: 'Panini Bread Loaves', unit: 'pcs', reorder_point: 10, reorder_qty: 30 },
+    ];
+
+    for (const ing of defaultIngredients) {
+      await prisma.ingredient.create({
+        data: {
+          branch_id: newBranch.id,
+          ...ing,
+        },
+      });
+    }
+
+    res.json({ branch: newBranch });
+  } catch (err) {
+    console.error('Create branch error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create branch.' } });
+  }
+});
+
+// 10. Update Branch
+app.put('/api/branches/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  const { name, address, timezone, currency, locale } = req.body;
+  try {
+    const updatedBranch = await prisma.branch.update({
+      where: { id },
+      data: { name, address, timezone, currency, locale },
+    });
+    res.json({ branch: updatedBranch });
+  } catch (err) {
+    console.error('Update branch error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to update branch.' } });
+  }
+});
+
+// 11. Delete Branch
+app.delete('/api/branches/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  try {
+    const ordersCount = await prisma.order.count({ where: { branch_id: id } });
+    if (ordersCount > 0) {
+      return res.status(400).json({
+        error: {
+          code: 'ACTIVE_ORDERS_EXIST',
+          message: 'Cannot delete branch because it has transactional order history.',
+        },
+      });
+    }
+    await prisma.branch.delete({ where: { id } });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Delete branch error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to delete branch.' } });
+  }
+});
+
 // Create HTTP and WebSocket server
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
