@@ -370,3 +370,139 @@ staffRouter.get('/till/active/:terminalId', authenticate, async (req: Authentica
     });
   }
 });
+
+// 8. List Employees (Branch scoped for Manager, Global/Scoped for Owner)
+staffRouter.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    let whereClause: any = { employment_status: 'active' };
+    if (req.staff!.role !== 'admin') {
+      whereClause.branch_id = req.staff!.branch_id;
+    } else if (req.query.branchId) {
+      whereClause.branch_id = req.query.branchId as string;
+    }
+
+    const staffList = await prisma.staff.findMany({
+      where: whereClause,
+      orderBy: { name: 'asc' },
+      select: {
+        id: true,
+        branch_id: true,
+        branch: { select: { name: true } },
+        name: true,
+        role: true,
+        email: true,
+        employment_status: true,
+      }
+    });
+    res.json({ staff: staffList });
+  } catch (err) {
+    console.error('List staff error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to retrieve staff list.' } });
+  }
+});
+
+// 9. Hire Employee (Manager locked to their own branch, Owner global assignment)
+staffRouter.post('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { name, role, pin, email, password, branchId } = req.body;
+  if (!name || !role || !pin) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'Name, role, and PIN are required.' } });
+  }
+  try {
+    let assignedBranchId = branchId;
+    if (req.staff!.role !== 'admin') {
+      assignedBranchId = req.staff!.branch_id;
+      if (['admin', 'manager'].includes(role)) {
+        return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Managers cannot create admin or manager accounts.' } });
+      }
+    }
+
+    const pinHash = await bcrypt.hash(pin, 10);
+    const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+
+    const newStaff = await prisma.staff.create({
+      data: {
+        name,
+        role,
+        pin_hash: pinHash,
+        email: email || null,
+        password_hash: passwordHash,
+        branch_id: assignedBranchId,
+        employment_status: 'active',
+      },
+    });
+
+    res.json({ staff: newStaff });
+  } catch (err) {
+    console.error('Create staff error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to register employee.' } });
+  }
+});
+
+// 10. Update Employee details (Branch locked for Manager)
+staffRouter.put('/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  const { name, role, pin, email, password, branchId } = req.body;
+  try {
+    const existing = await prisma.staff.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Employee not found.' } });
+    }
+
+    if (req.staff!.role !== 'admin') {
+      if (existing.branch_id !== req.staff!.branch_id) {
+        return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Cannot modify employee from another branch.' } });
+      }
+      if (role && ['admin', 'manager'].includes(role)) {
+        return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Cannot promote employee to admin or manager.' } });
+      }
+    }
+
+    let dataToUpdate: any = {};
+    if (name !== undefined) dataToUpdate.name = name;
+    if (role !== undefined) dataToUpdate.role = role;
+    if (email !== undefined) dataToUpdate.email = email || null;
+    if (branchId !== undefined && req.staff!.role === 'admin') dataToUpdate.branch_id = branchId;
+
+    if (pin) {
+      dataToUpdate.pin_hash = await bcrypt.hash(pin, 10);
+    }
+    if (password) {
+      dataToUpdate.password_hash = await bcrypt.hash(password, 10);
+    }
+
+    const updated = await prisma.staff.update({
+      where: { id },
+      data: dataToUpdate,
+    });
+
+    res.json({ staff: updated });
+  } catch (err) {
+    console.error('Update staff error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to update employee.' } });
+  }
+});
+
+// 11. Soft Delete / Terminate Employee
+staffRouter.delete('/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  try {
+    const existing = await prisma.staff.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Employee not found.' } });
+    }
+
+    if (req.staff!.role !== 'admin' && existing.branch_id !== req.staff!.branch_id) {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Cannot terminate employee from another branch.' } });
+    }
+
+    await prisma.staff.update({
+      where: { id },
+      data: { employment_status: 'inactive' },
+    });
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Delete staff error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to terminate employee.' } });
+  }
+});
