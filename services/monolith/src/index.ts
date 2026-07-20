@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { Response } from 'express';
 import cors from 'cors';
 import * as http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -9,6 +9,8 @@ import { orderRouter } from './modules/order/order.controller';
 import { inventoryRouter } from './modules/inventory/inventory.controller';
 import { paymentRouter } from './modules/payment/payment.controller';
 import { reportingRouter } from './modules/reporting/reporting.controller';
+import { authenticate, AuthenticatedRequest } from './shared/auth';
+import { writeAuditLog } from './shared/audit-logger';
 
 const app = express();
 const port = process.env.PORT || 4000;
@@ -26,11 +28,12 @@ app.use('/api/reports', reportingRouter);
 // 1. Get Menu (Categories + Items + Modifiers)
 app.get('/api/menu', async (req, res) => {
   try {
+    const includeArchived = req.query.include_archived === 'true';
     const categories = await prisma.menuCategory.findMany({
       orderBy: { sort_order: 'asc' },
       include: {
         items: {
-          where: { is_active: true },
+          where: includeArchived ? undefined : { is_active: true },
           include: {
             modifiers: {
               include: { group: true },
@@ -76,6 +79,98 @@ app.get('/api/customers', async (req, res) => {
 // 4. Health Check
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date() });
+});
+
+// 5. Create Menu Item
+app.post('/api/menu/items', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { category_id, name, base_price_minor, station } = req.body;
+  if (!category_id || !name || base_price_minor === undefined || !station) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'category_id, name, base_price_minor, and station are required.' } });
+  }
+
+  try {
+    const branch = await prisma.branch.findUnique({
+      where: { id: req.staff!.branch_id },
+    });
+
+    if (!branch) {
+      return res.status(404).json({ error: { code: 'BRANCH_NOT_FOUND', message: 'Staff branch not found.' } });
+    }
+
+    const item = await prisma.menuItem.create({
+      data: {
+        company_id: branch.company_id,
+        category_id,
+        name,
+        base_price_minor: parseInt(base_price_minor),
+        station,
+        is_active: true,
+      },
+    });
+
+    await writeAuditLog({
+      actorId: req.staff!.id,
+      action: 'menu.item.create',
+      entityType: 'MenuItem',
+      entityId: item.id,
+      after: item,
+    });
+
+    res.json({ item });
+  } catch (err) {
+    console.error('Create menu item error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create menu item.' } });
+  }
+});
+
+// 6. Soft Delete (Archive) Menu Item
+app.delete('/api/menu/items/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  try {
+    const item = await prisma.menuItem.update({
+      where: { id },
+      data: { is_active: false },
+    });
+
+    await writeAuditLog({
+      actorId: req.staff!.id,
+      action: 'menu.item.archive',
+      entityType: 'MenuItem',
+      entityId: id,
+      before: { is_active: true },
+      after: { is_active: false },
+    });
+
+    res.json({ success: true, item });
+  } catch (err) {
+    console.error('Archive menu item error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to archive menu item.' } });
+  }
+});
+
+// 7. Restore (Unarchive) Menu Item
+app.post('/api/menu/items/:id/restore', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  try {
+    const item = await prisma.menuItem.update({
+      where: { id },
+      data: { is_active: true },
+    });
+
+    await writeAuditLog({
+      actorId: req.staff!.id,
+      action: 'menu.item.restore',
+      entityType: 'MenuItem',
+      entityId: id,
+      before: { is_active: false },
+      after: { is_active: true },
+    });
+
+    res.json({ success: true, item });
+  } catch (err) {
+    console.error('Restore menu item error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to restore menu item.' } });
+  }
 });
 
 // Create HTTP and WebSocket server
