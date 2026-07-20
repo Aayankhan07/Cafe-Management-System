@@ -40,6 +40,11 @@ staffRouter.post('/verify-pin', async (req, res) => {
     });
     const permissions = roleRecord ? JSON.parse(roleRecord.permissions) : [];
 
+    const staffBranch = await prisma.branch.findUnique({
+      where: { id: matchedStaff.branch_id },
+      include: { terminals: true },
+    });
+
     const token = generateToken({
       id: matchedStaff.id,
       email: matchedStaff.email || '',
@@ -53,6 +58,8 @@ staffRouter.post('/verify-pin', async (req, res) => {
         name: matchedStaff.name,
         role: matchedStaff.role,
         branch_id: matchedStaff.branch_id,
+        branch_name: staffBranch?.name || '',
+        terminals: staffBranch?.terminals || [],
         permissions,
       },
     });
