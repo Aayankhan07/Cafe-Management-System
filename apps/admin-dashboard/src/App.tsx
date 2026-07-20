@@ -56,7 +56,7 @@ export default function App() {
   const [staffProfile, setStaffProfile] = useState<any>(null);
 
   // Active View
-  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu'>('analytics');
 
   // View States
   const [kpis, setKpis] = useState<KPIS | null>(null);
@@ -64,18 +64,35 @@ export default function App() {
   const [ingredients, setIngredients] = useState<Ingredient[]>([]);
   const [cogsReport, setCogsReport] = useState<COGSItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [branches, setBranches] = useState<any[]>([]);
+  const [selectedBranchId, setSelectedBranchId] = useState<string>('');
 
   // Stock Adjustment Modal
   const [isAdjustingStock, setIsAdjustingStock] = useState<Ingredient | null>(null);
   const [adjustQty, setAdjustQty] = useState('');
   const [adjustReason, setAdjustReason] = useState<'receiving' | 'waste' | 'adjustment'>('receiving');
 
-  // Trigger loads when token or tab changes
+  // Add Ingredient Modal
+  const [isAddingIngredient, setIsAddingIngredient] = useState(false);
+  const [newIngName, setNewIngName] = useState('');
+  const [newIngUnit, setNewIngUnit] = useState('g');
+  const [newIngReorderPoint, setNewIngReorderPoint] = useState('100');
+  const [newIngReorderQty, setNewIngReorderQty] = useState('500');
+
+  // Menu Management States
+  const [categories, setCategories] = useState<any[]>([]);
+  const [isAddingMenuItem, setIsAddingMenuItem] = useState(false);
+  const [newItemName, setNewItemName] = useState('');
+  const [newItemCategoryId, setNewItemCategoryId] = useState('');
+  const [newItemPrice, setNewItemPrice] = useState('4.50');
+  const [newItemStation, setNewItemStation] = useState('kitchen');
+
+  // Trigger loads when token, tab, or selected branch changes
   useEffect(() => {
     if (token) {
       loadData();
     }
-  }, [token, activeTab]);
+  }, [token, activeTab, selectedBranchId]);
 
   const loadData = () => {
     if (activeTab === 'analytics') {
@@ -87,6 +104,23 @@ export default function App() {
       fetchCOGS();
     } else if (activeTab === 'audit') {
       fetchAuditLogs();
+    } else if (activeTab === 'menu') {
+      fetchMenu();
+    }
+  };
+
+  const fetchMenu = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/menu?include_archived=true`);
+      const data = await res.json();
+      if (res.ok) {
+        setCategories(data.categories || []);
+        if (data.categories?.length > 0 && !newItemCategoryId) {
+          setNewItemCategoryId(data.categories[0].id);
+        }
+      }
+    } catch (err) {
+      console.error('Error fetching menu:', err);
     }
   };
 
@@ -103,7 +137,9 @@ export default function App() {
       if (res.ok) {
         setToken(data.token);
         setStaffProfile(data.staff);
+        setSelectedBranchId(data.staff.branch_id);
         setAuthError('');
+        fetchBranches(data.token);
       } else {
         setAuthError(data.error?.message || 'Login failed.');
       }
@@ -112,9 +148,23 @@ export default function App() {
     }
   };
 
+  const fetchBranches = async (authToken: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/branches`, {
+        headers: { 'Authorization': `Bearer ${authToken}` },
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setBranches(data.branches || []);
+      }
+    } catch (err) {
+      console.error('Error fetching branches:', err);
+    }
+  };
+
   const fetchKPIs = async () => {
     try {
-      const res = await fetch(`${API_BASE}/reports/kpis`, {
+      const res = await fetch(`${API_BASE}/reports/kpis?branchId=${selectedBranchId}`, {
         headers: { 'Authorization': `Bearer ${token}` },
       });
       const data = await res.json();
@@ -126,7 +176,7 @@ export default function App() {
 
   const fetchOrders = async () => {
     try {
-      const res = await fetch(`${API_BASE}/orders?limit=20`, {
+      const res = await fetch(`${API_BASE}/orders?limit=20&branchId=${selectedBranchId}`, {
         headers: { 'Authorization': `Bearer ${token}` },
       });
       const data = await res.json();
@@ -138,7 +188,7 @@ export default function App() {
 
   const fetchIngredients = async () => {
     try {
-      const res = await fetch(`${API_BASE}/inventory/ingredients`, {
+      const res = await fetch(`${API_BASE}/inventory/ingredients?branchId=${selectedBranchId}`, {
         headers: { 'Authorization': `Bearer ${token}` },
       });
       const data = await res.json();
@@ -150,7 +200,7 @@ export default function App() {
 
   const fetchCOGS = async () => {
     try {
-      const res = await fetch(`${API_BASE}/reports/cogs`, {
+      const res = await fetch(`${API_BASE}/reports/cogs?branchId=${selectedBranchId}`, {
         headers: { 'Authorization': `Bearer ${token}` },
       });
       const data = await res.json();
@@ -162,7 +212,7 @@ export default function App() {
 
   const fetchAuditLogs = async () => {
     try {
-      const res = await fetch(`${API_BASE}/reports/audit-logs?limit=30`, {
+      const res = await fetch(`${API_BASE}/reports/audit-logs?limit=30&branchId=${selectedBranchId}`, {
         headers: { 'Authorization': `Bearer ${token}` },
       });
       const data = await res.json();
@@ -211,6 +261,131 @@ export default function App() {
     }
   };
 
+  const handleAddIngredientSubmit = async () => {
+    if (!newIngName) {
+      alert('Ingredient name is required.');
+      return;
+    }
+
+    try {
+      const res = await fetch(`${API_BASE}/inventory/ingredients`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: newIngName,
+          unit: newIngUnit,
+          reorder_point: parseFloat(newIngReorderPoint),
+          reorder_qty: parseFloat(newIngReorderQty),
+          branch_id: selectedBranchId,
+        }),
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        alert('Ingredient added successfully!');
+        setIsAddingIngredient(false);
+        setNewIngName('');
+        setNewIngUnit('g');
+        setNewIngReorderPoint('100');
+        setNewIngReorderQty('500');
+        fetchIngredients();
+      } else {
+        alert(data.error?.message || 'Failed to add ingredient.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleAddMenuItemSubmit = async () => {
+    if (!newItemName) {
+      alert('Menu item name is required.');
+      return;
+    }
+
+    try {
+      const priceMinor = Math.round(parseFloat(newItemPrice) * 100);
+      const res = await fetch(`${API_BASE}/menu/items`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          category_id: newItemCategoryId,
+          name: newItemName,
+          base_price_minor: priceMinor,
+          station: newItemStation,
+        }),
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        alert('Menu item created successfully!');
+        setIsAddingMenuItem(false);
+        setNewItemName('');
+        setNewItemPrice('4.50');
+        setNewItemStation('kitchen');
+        fetchMenu();
+      } else {
+        alert(data.error?.message || 'Failed to create menu item.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleArchiveMenuItem = async (itemId: string) => {
+    if (!confirm('Are you sure you want to archive this menu item? It will be hidden from the POS screen.')) return;
+
+    try {
+      const res = await fetch(`${API_BASE}/menu/items/${itemId}`, {
+        method: 'DELETE',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+        },
+      });
+
+      if (res.ok) {
+        alert('Menu item archived successfully.');
+        fetchMenu();
+      } else {
+        const data = await res.json();
+        alert(data.error?.message || 'Failed to archive menu item.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleRestoreMenuItem = async (itemId: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/menu/items/${itemId}/restore`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+        },
+      });
+
+      if (res.ok) {
+        alert('Menu item restored successfully.');
+        fetchMenu();
+      } else {
+        const data = await res.json();
+        alert(data.error?.message || 'Failed to restore menu item.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
   const handleLogout = () => {
     setToken(null);
     setStaffProfile(null);
@@ -219,11 +394,19 @@ export default function App() {
   // 1. Unauthenticated Login Screen
   if (!token) {
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', gap: '24px', backgroundColor: 'var(--bg-base)' }}>
-        <h1 style={{ fontSize: '32px', fontWeight: 700, color: 'var(--accent-primary)' }}>☕ CaféOS HQ</h1>
-        <Card elevation="lg" style={{ padding: '32px', width: '380px' }}>
+      <div style={{
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        height: '100vh',
+        gap: '24px',
+        background: 'linear-gradient(135deg, var(--bg-base) 0%, var(--shadow-dark) 100%)'
+      }}>
+        <h1 style={{ fontSize: '38px', fontWeight: 800, color: 'var(--accent-primary)', fontFamily: 'var(--font-display)', letterSpacing: '-0.5px' }}>CaféOS HQ</h1>
+        <Card className="glass-surface" elevation="lg" style={{ padding: '36px', width: '380px', border: '1px solid rgba(255, 255, 255, 0.4)' }}>
           <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            <h2 style={{ textAlign: 'center', color: 'var(--text-primary)', marginBottom: '8px' }}>Manager Dashboard Access</h2>
+            <h2 style={{ textAlign: 'center', color: 'var(--text-primary)', fontWeight: 700, fontSize: '18px', marginBottom: '8px' }}>Manager Dashboard Access</h2>
             <Input
               label="Email Account"
               type="email"
@@ -239,7 +422,7 @@ export default function App() {
               required
             />
             {authError && (
-              <div style={{ color: 'var(--status-error)', fontSize: '13px', textAlign: 'center' }}>
+              <div style={{ color: 'var(--status-error)', fontSize: '13px', textAlign: 'center', fontWeight: 600 }}>
                 {authError}
               </div>
             )}
@@ -264,37 +447,79 @@ export default function App() {
             <Button
               onClick={() => setActiveTab('analytics')}
               variant={activeTab === 'analytics' ? 'accent' : 'neutral'}
-              style={{ justifyContent: 'flex-start', padding: '12px 16px', borderRadius: '12px', fontSize: '15px' }}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'analytics' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
             >
-              📈 Financial KPIs
+              Financial KPIs
             </Button>
             <Button
               onClick={() => setActiveTab('inventory')}
               variant={activeTab === 'inventory' ? 'accent' : 'neutral'}
-              style={{ justifyContent: 'flex-start', padding: '12px 16px', borderRadius: '12px', fontSize: '15px' }}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'inventory' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
             >
-              📦 Branch Stock
+              Branch Stock
             </Button>
             <Button
               onClick={() => setActiveTab('cogs')}
               variant={activeTab === 'cogs' ? 'accent' : 'neutral'}
-              style={{ justifyContent: 'flex-start', padding: '12px 16px', borderRadius: '12px', fontSize: '15px' }}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'cogs' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
             >
-              📊 COGS & Margins
+              COGS & Margins
             </Button>
             <Button
               onClick={() => setActiveTab('audit')}
               variant={activeTab === 'audit' ? 'accent' : 'neutral'}
-              style={{ justifyContent: 'flex-start', padding: '12px 16px', borderRadius: '12px', fontSize: '15px' }}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'audit' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
             >
-              🛡️ Audit Logs
+              Audit Logs
+            </Button>
+            <Button
+              onClick={() => setActiveTab('menu')}
+              variant={activeTab === 'menu' ? 'accent' : 'neutral'}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'menu' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
+            >
+              Menu Options
             </Button>
           </nav>
         </div>
 
         {/* User Info footer */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', borderTop: '1px solid var(--shadow-dark)', paddingTop: '16px' }}>
-          <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', paddingLeft: '8px' }}>👤 {staffProfile?.name}</span>
+          <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', paddingLeft: '8px' }}>{staffProfile?.name}</span>
           <Button onClick={handleLogout} style={{ padding: '8px 16px', fontSize: '13px' }}>Logout Account</Button>
         </div>
       </div>
@@ -302,10 +527,46 @@ export default function App() {
       {/* Main Body view */}
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {/* Sub-header */}
-        <header style={{ height: '72px', borderBottom: '1px solid var(--shadow-dark)', display: 'flex', alignItems: 'center', padding: '0 24px', backgroundColor: 'var(--surface-raised)' }}>
+        <header style={{
+          height: '72px',
+          borderBottom: '1px solid var(--shadow-dark)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          padding: '0 24px',
+          backgroundColor: 'var(--surface-raised)'
+        }}>
           <h1 style={{ fontSize: '22px', fontWeight: 700, color: 'var(--text-primary)', textTransform: 'capitalize' }}>
-            {activeTab === 'cogs' ? 'Cost of Goods Sold (COGS)' : activeTab + ' panel'}
+            {activeTab === 'cogs' ? 'Cost of Goods Sold (COGS)' : activeTab === 'menu' ? 'Menu Options Management' : activeTab + ' panel'}
           </h1>
+
+          {/* Branch Selector for Admin */}
+          {staffProfile?.role === 'admin' && branches.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>Active Location:</span>
+              <select
+                value={selectedBranchId}
+                onChange={(e) => setSelectedBranchId(e.target.value)}
+                style={{
+                  padding: '8px 16px',
+                  borderRadius: '12px',
+                  backgroundColor: 'var(--bg-base)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--shadow-dark)',
+                  fontSize: '14px',
+                  fontWeight: 600,
+                  outline: 'none',
+                  cursor: 'pointer'
+                }}
+              >
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </header>
 
         {/* View Scroll Area */}
@@ -314,25 +575,25 @@ export default function App() {
           {activeTab === 'analytics' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '24px' }}>
-                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px', borderTop: '4px solid var(--accent-primary)' }}>
                   <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>Today's Sales Revenue</div>
                   <div style={{ fontSize: '32px', fontWeight: 700, color: 'var(--accent-primary)' }}>
                     ${kpis ? (kpis.today_sales_minor / 100).toFixed(2) : '0.00'}
                   </div>
                 </Card>
-                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px', borderTop: '4px solid var(--accent-info)' }}>
                   <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>Transactions Completed</div>
                   <div style={{ fontSize: '32px', fontWeight: 700, color: 'var(--text-primary)' }}>
                     {kpis?.orders_count || 0}
                   </div>
                 </Card>
-                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px', borderTop: '4px solid var(--accent-secondary)' }}>
                   <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>Average Ticket Size</div>
                   <div style={{ fontSize: '32px', fontWeight: 700, color: 'var(--text-primary)' }}>
                     ${kpis ? (kpis.average_ticket_minor / 100).toFixed(2) : '0.00'}
                   </div>
                 </Card>
-                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '8px', borderTop: '4px solid var(--status-warning)' }}>
                   <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>Order Void Rate</div>
                   <div style={{ fontSize: '32px', fontWeight: 700, color: kpis && kpis.void_rate_percentage > 5 ? 'var(--status-error)' : 'var(--text-primary)' }}>
                     {kpis?.void_rate_percentage || 0}%
@@ -382,7 +643,10 @@ export default function App() {
             <Card style={{ padding: '24px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Stock Balance Ledger</h3>
-                <Button onClick={fetchIngredients} style={{ padding: '6px 12px', fontSize: '13px' }}>🔄 Refresh</Button>
+                <div style={{ display: 'flex', gap: '12px' }}>
+                  <Button onClick={() => setIsAddingIngredient(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Add Ingredient</Button>
+                  <Button onClick={fetchIngredients} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
+                </div>
               </div>
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
@@ -421,7 +685,7 @@ export default function App() {
                               onClick={() => setIsAdjustingStock(ing)}
                               style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
                             >
-                              ⚙️ Adjust Stock
+                              Adjust Stock
                             </Button>
                           </td>
                         </tr>
@@ -509,6 +773,65 @@ export default function App() {
               </div>
             </Card>
           )}
+
+          {/* TAB 5: MENU MANAGEMENT */}
+          {activeTab === 'menu' && (
+            <Card style={{ padding: '24px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Menu Options Management</h3>
+                <div style={{ display: 'flex', gap: '12px' }}>
+                  <Button onClick={() => setIsAddingMenuItem(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Add Menu Item</Button>
+                  <Button onClick={fetchMenu} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
+                </div>
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '2px solid var(--shadow-dark)', color: 'var(--text-secondary)', height: '40px' }}>
+                      <th>Category</th>
+                      <th>Item Name</th>
+                      <th>Base Price ($)</th>
+                      <th>Station</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {categories.flatMap((cat) =>
+                      cat.items.map((item: any) => (
+                        <tr key={item.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)', opacity: item.is_active ? 1 : 0.6 }}>
+                          <td style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>{cat.name}</td>
+                          <td style={{ fontWeight: 600 }}>
+                            {item.name} {!item.is_active && <Badge type="warning" label="Archived" style={{ fontSize: '10px', marginLeft: '8px' }} />}
+                          </td>
+                          <td>${(item.base_price_minor / 100).toFixed(2)}</td>
+                          <td style={{ textTransform: 'capitalize' }}>{item.station}</td>
+                          <td>
+                            {item.is_active ? (
+                              <Button
+                                onClick={() => handleArchiveMenuItem(item.id)}
+                                variant="destructive"
+                                style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                              >
+                                Archive Item
+                              </Button>
+                            ) : (
+                              <Button
+                                onClick={() => handleRestoreMenuItem(item.id)}
+                                variant="accent"
+                                style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                              >
+                                Restore Item
+                              </Button>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
         </div>
       </div>
 
@@ -545,6 +868,143 @@ export default function App() {
 
           <Button variant="accent" onClick={handleAdjustStockSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Submit Stock Movement Ledger
+          </Button>
+        </div>
+      </Modal>
+      {/* Add Ingredient Modal */}
+      <Modal
+        isOpen={isAddingIngredient}
+        onClose={() => setIsAddingIngredient(false)}
+        title="Add New Ingredient"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Ingredient Name"
+            type="text"
+            value={newIngName}
+            onChange={(e) => setNewIngName(e.target.value)}
+            placeholder="e.g. Decaf Beans"
+          />
+
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Unit</label>
+            <select
+              value={newIngUnit}
+              onChange={(e) => setNewIngUnit(e.target.value)}
+              style={{
+                width: '100%',
+                height: '44px',
+                borderRadius: '12px',
+                padding: '0 12px',
+                border: 'none',
+                backgroundColor: 'var(--bg-base)',
+                color: 'var(--text-primary)',
+                boxShadow: 'inset var(--shadow-dark)',
+                fontSize: '14px',
+                outline: 'none'
+              }}
+            >
+              {['g', 'ml', 'pcs', 'oz', 'kg'].map(u => (
+                <option key={u} value={u}>{u}</option>
+              ))}
+            </select>
+          </div>
+
+          <Input
+            label="Reorder Point (Threshold)"
+            type="number"
+            value={newIngReorderPoint}
+            onChange={(e) => setNewIngReorderPoint(e.target.value)}
+            placeholder="e.g. 100"
+          />
+
+          <Input
+            label="Reorder Quantity"
+            type="number"
+            value={newIngReorderQty}
+            onChange={(e) => setNewIngReorderQty(e.target.value)}
+            placeholder="e.g. 500"
+          />
+
+          <Button variant="accent" onClick={handleAddIngredientSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Create Ingredient
+          </Button>
+        </div>
+      </Modal>
+      {/* Add Menu Item Modal */}
+      <Modal
+        isOpen={isAddingMenuItem}
+        onClose={() => setIsAddingMenuItem(false)}
+        title="Add New Menu Item"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Item Name"
+            type="text"
+            value={newItemName}
+            onChange={(e) => setNewItemName(e.target.value)}
+            placeholder="e.g. Decaf Latte"
+          />
+
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Category</label>
+            <select
+              value={newItemCategoryId}
+              onChange={(e) => setNewItemCategoryId(e.target.value)}
+              style={{
+                width: '100%',
+                height: '44px',
+                borderRadius: '12px',
+                padding: '0 12px',
+                border: 'none',
+                backgroundColor: 'var(--bg-base)',
+                color: 'var(--text-primary)',
+                boxShadow: 'inset var(--shadow-dark)',
+                fontSize: '14px',
+                outline: 'none'
+              }}
+            >
+              {categories.map(cat => (
+                <option key={cat.id} value={cat.id}>{cat.name}</option>
+              ))}
+            </select>
+          </div>
+
+          <Input
+            label="Base Price ($)"
+            type="number"
+            value={newItemPrice}
+            onChange={(e) => setNewItemPrice(e.target.value)}
+            placeholder="e.g. 4.50"
+            step="0.01"
+          />
+
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Preparation Station</label>
+            <select
+              value={newItemStation}
+              onChange={(e) => setNewItemStation(e.target.value)}
+              style={{
+                width: '100%',
+                height: '44px',
+                borderRadius: '12px',
+                padding: '0 12px',
+                border: 'none',
+                backgroundColor: 'var(--bg-base)',
+                color: 'var(--text-primary)',
+                boxShadow: 'inset var(--shadow-dark)',
+                fontSize: '14px',
+                outline: 'none'
+              }}
+            >
+              {['espresso', 'kitchen', 'bar'].map(s => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+
+          <Button variant="accent" onClick={handleAddMenuItemSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Create Menu Item
           </Button>
         </div>
       </Modal>
