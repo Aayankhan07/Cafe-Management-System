@@ -109,6 +109,68 @@ async function main() {
   });
   console.log('👤 Created Staff accounts (Alice [1234], Bob [5678], Charlie [9999])');
 
+  // 3b. Create Uptown Branch
+  const branchUptown = await prisma.branch.create({
+    data: {
+      company_id: company.id,
+      region_id: region.id,
+      name: 'Uptown Coffee Hub',
+      address: '500 Boylston Street, Boston, MA 02116',
+      timezone: 'America/New_York',
+      currency: 'USD',
+      locale: 'en-US',
+    },
+  });
+  console.log(`📍 Created Uptown Branch: ${branchUptown.name}`);
+
+  // 4b. Create Uptown Terminals
+  await prisma.terminal.create({
+    data: {
+      id: 'pos-terminal-02',
+      branch_id: branchUptown.id,
+      name: 'POS-Terminal-02',
+      type: 'pos',
+    },
+  });
+  await prisma.terminal.create({
+    data: {
+      id: 'kds-kitchen-02',
+      branch_id: branchUptown.id,
+      name: 'KDS-Kitchen-02',
+      type: 'kds',
+    },
+  });
+  await prisma.terminal.create({
+    data: {
+      id: 'kds-bar-02',
+      branch_id: branchUptown.id,
+      name: 'KDS-Espresso-02',
+      type: 'kds',
+    },
+  });
+  console.log('🖥️ Created Uptown Terminals (POS, Kitchen KDS, Espresso KDS)');
+
+  // 5b. Create Uptown Staff
+  await prisma.staff.create({
+    data: {
+      branch_id: branchUptown.id,
+      name: 'Uptown Cashier',
+      role: 'cashier',
+      pin_hash: await bcrypt.hash('1111', 10),
+      employment_status: 'active',
+    },
+  });
+  await prisma.staff.create({
+    data: {
+      branch_id: branchUptown.id,
+      name: 'Uptown Manager',
+      role: 'manager',
+      pin_hash: await bcrypt.hash('2222', 10),
+      employment_status: 'active',
+    },
+  });
+  console.log('👤 Created Uptown Staff accounts (Uptown Cashier [1111], Uptown Manager [2222])');
+
   // Seed default Role permissions
   await prisma.role.createMany({
     data: [
@@ -264,6 +326,60 @@ async function main() {
     });
   }
   console.log('📥 Seeded Initial Stock Movement Ledgers');
+
+  // 9b. Create Ingredients for Uptown Branch
+  const ingEspressoBeansUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Espresso Roast Beans', unit: 'g', reorder_point: 3000, reorder_qty: 10000 },
+  });
+  const ingCoffeeBeansUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Drip Coffee Beans', unit: 'g', reorder_point: 2000, reorder_qty: 5000 },
+  });
+  const ingWholeMilkUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Whole Milk', unit: 'ml', reorder_point: 5000, reorder_qty: 10000 },
+  });
+  const ingOatMilkUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Oat Milk', unit: 'ml', reorder_point: 3000, reorder_qty: 8000 },
+  });
+  const ingMatchaUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Uji Matcha Powder', unit: 'g', reorder_point: 200, reorder_qty: 500 },
+  });
+  const ingCroissantUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Frozen Chocolate Croissants', unit: 'pcs', reorder_point: 10, reorder_qty: 30 },
+  });
+  const ingMuffinUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Frozen Blueberry Muffins', unit: 'pcs', reorder_point: 10, reorder_qty: 30 },
+  });
+  const ingTurkeyUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Turkey Breast Slices', unit: 'pcs', reorder_point: 15, reorder_qty: 50 },
+  });
+  const ingBreadUptown = await prisma.ingredient.create({
+    data: { branch_id: branchUptown.id, name: 'Panini Bread Loaves', unit: 'pcs', reorder_point: 10, reorder_qty: 30 },
+  });
+
+  const initialMovementsUptown = [
+    { ingId: ingEspressoBeansUptown.id, qty: 12000 },
+    { ingId: ingCoffeeBeansUptown.id, qty: 8000 },
+    { ingId: ingWholeMilkUptown.id, qty: 20000 },
+    { ingId: ingOatMilkUptown.id, qty: 15000 },
+    { ingId: ingMatchaUptown.id, qty: 800 },
+    { ingId: ingCroissantUptown.id, qty: 40 },
+    { ingId: ingMuffinUptown.id, qty: 35 },
+    { ingId: ingTurkeyUptown.id, qty: 80 },
+    { ingId: ingBreadUptown.id, qty: 45 },
+  ];
+
+  for (const m of initialMovementsUptown) {
+    await prisma.stockMovement.create({
+      data: {
+        branch_id: branchUptown.id,
+        ingredient_id: m.ingId,
+        delta_qty: m.qty,
+        reason: 'receiving',
+        created_by: adminStaff.id,
+      },
+    });
+  }
+  console.log('📥 Seeded Uptown Initial Stock Movement Ledgers');
 
   // 10. Create Recipes (BOM)
   // Espresso Double Shot Recipe
