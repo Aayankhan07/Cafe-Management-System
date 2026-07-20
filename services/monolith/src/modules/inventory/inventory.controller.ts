@@ -66,10 +66,23 @@ eventBus.subscribe('order.item.status_changed', async (payload: {
 
     // Deduct stock per ingredient in recipe
     for (const line of recipeLines) {
+      let targetIngredient = line.ingredient;
+      if (line.ingredient.branch_id !== payload.branchId) {
+        const branchMatch = await prisma.ingredient.findFirst({
+          where: {
+            name: line.ingredient.name,
+            branch_id: payload.branchId,
+          },
+        });
+        if (branchMatch) {
+          targetIngredient = branchMatch;
+        }
+      }
+
       let finalQty = line.qty;
 
       // Domain logic override: if customer chose Oat/Almond Milk, replace Whole Milk deduction
-      if (line.ingredient.name === 'Whole Milk' && hasAlternativeMilk) {
+      if (targetIngredient.name === 'Whole Milk' && hasAlternativeMilk) {
         // Skip whole milk deduction
         continue;
       }
@@ -81,7 +94,7 @@ eventBus.subscribe('order.item.status_changed', async (payload: {
       const movement = await prisma.stockMovement.create({
         data: {
           branch_id: payload.branchId,
-          ingredient_id: line.ingredient_id,
+          ingredient_id: targetIngredient.id,
           delta_qty: -totalDeduction,
           reason: 'sale',
           reference_id: payload.itemId,
@@ -90,16 +103,16 @@ eventBus.subscribe('order.item.status_changed', async (payload: {
       });
 
       // Recalculate current stock to check alerts
-      const currentStock = await getIngredientStock(line.ingredient_id);
+      const currentStock = await getIngredientStock(targetIngredient.id);
 
       // Low Stock Alert
-      if (currentStock < line.ingredient.reorder_point) {
+      if (currentStock < targetIngredient.reorder_point) {
         eventBus.publish('inventory.low_stock', {
           branchId: payload.branchId,
-          ingredientId: line.ingredient_id,
-          name: line.ingredient.name,
+          ingredientId: targetIngredient.id,
+          name: targetIngredient.name,
           currentStock,
-          reorderPoint: line.ingredient.reorder_point,
+          reorderPoint: targetIngredient.reorder_point,
         });
       }
 
@@ -107,8 +120,8 @@ eventBus.subscribe('order.item.status_changed', async (payload: {
       if (currentStock < 0) {
         eventBus.publish('inventory.oversell_risk', {
           branchId: payload.branchId,
-          ingredientId: line.ingredient_id,
-          name: line.ingredient.name,
+          ingredientId: targetIngredient.id,
+          name: targetIngredient.name,
           currentStock,
         });
       }
