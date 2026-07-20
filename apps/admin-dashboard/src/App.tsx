@@ -56,7 +56,7 @@ export default function App() {
   const [staffProfile, setStaffProfile] = useState<any>(null);
 
   // Active View
-  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches'>('analytics');
 
   // View States
   const [kpis, setKpis] = useState<KPIS | null>(null);
@@ -87,6 +87,22 @@ export default function App() {
   const [newItemPrice, setNewItemPrice] = useState('4.50');
   const [newItemStation, setNewItemStation] = useState('kitchen');
 
+  // Branch Management CRUD States
+  const [isAddingBranch, setIsAddingBranch] = useState(false);
+  const [isEditingBranch, setIsEditingBranch] = useState<any | null>(null);
+
+  const [newBranchName, setNewBranchName] = useState('');
+  const [newBranchAddress, setNewBranchAddress] = useState('');
+  const [newBranchTimezone, setNewBranchTimezone] = useState('America/New_York');
+  const [newBranchCurrency, setNewBranchCurrency] = useState('USD');
+  const [newBranchLocale, setNewBranchLocale] = useState('en-US');
+
+  const [editBranchName, setEditBranchName] = useState('');
+  const [editBranchAddress, setEditBranchAddress] = useState('');
+  const [editBranchTimezone, setEditBranchTimezone] = useState('America/New_York');
+  const [editBranchCurrency, setEditBranchCurrency] = useState('USD');
+  const [editBranchLocale, setEditBranchLocale] = useState('en-US');
+
   // Trigger loads when token, tab, or selected branch changes
   useEffect(() => {
     if (token) {
@@ -106,6 +122,8 @@ export default function App() {
       fetchAuditLogs();
     } else if (activeTab === 'menu') {
       fetchMenu();
+    } else if (activeTab === 'branches') {
+      fetchBranches(token || '');
     }
   };
 
@@ -158,7 +176,94 @@ export default function App() {
         setBranches(data.branches || []);
       }
     } catch (err) {
-      console.error('Error fetching branches:', err);
+      console.error(err);
+    }
+  };
+
+  const handleAddBranchSubmit = async () => {
+    if (!newBranchName || !newBranchAddress) {
+      alert('Name and Address are required.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/branches`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          name: newBranchName,
+          address: newBranchAddress,
+          timezone: newBranchTimezone,
+          currency: newBranchCurrency,
+          locale: newBranchLocale,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Branch created successfully!');
+        setIsAddingBranch(false);
+        setNewBranchName('');
+        setNewBranchAddress('');
+        fetchBranches(token || '');
+      } else {
+        alert(data.error?.message || 'Failed to create branch.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleEditBranchSubmit = async () => {
+    if (!isEditingBranch) return;
+    try {
+      const res = await fetch(`${API_BASE}/branches/${isEditingBranch.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          name: editBranchName,
+          address: editBranchAddress,
+          timezone: editBranchTimezone,
+          currency: editBranchCurrency,
+          locale: editBranchLocale,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Branch updated successfully!');
+        setIsEditingBranch(null);
+        fetchBranches(token || '');
+      } else {
+        alert(data.error?.message || 'Failed to update branch.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleDeleteBranch = async (id: string) => {
+    if (!confirm('Are you sure you want to delete this branch?')) return;
+    try {
+      const res = await fetch(`${API_BASE}/branches/${id}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Branch deleted successfully.');
+        fetchBranches(token || '');
+      } else {
+        alert(data.error?.message || 'Deletion failed.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
     }
   };
 
@@ -513,6 +618,20 @@ export default function App() {
               }}
             >
               Menu Options
+            </Button>
+            <Button
+              onClick={() => setActiveTab('branches')}
+              variant={activeTab === 'branches' ? 'accent' : 'neutral'}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'branches' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
+            >
+              Locations
             </Button>
           </nav>
         </div>
