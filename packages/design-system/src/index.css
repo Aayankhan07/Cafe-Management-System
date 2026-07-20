@@ -1,59 +1,61 @@
-/* Import Google Fonts (Inter) */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+/* Import Google Fonts (Inter & Outfit) */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap');
 
 :root {
   /* Color Palette (Light Mode Default) */
-  --bg-base: #E6E9EF;
-  --surface-raised: #E6E9EF;
+  --bg-base: #F0F2F6;
+  --surface-raised: #F0F2F6;
   --shadow-light: #FFFFFF;
-  --shadow-dark: #B8BCC7;
-  --shadow-dark-strong: #A3A8B5;
+  --shadow-dark: #D1D6E2;
+  --shadow-dark-strong: #BDC2D1;
 
   /* Accents */
-  --accent-primary: #C97B4A;
-  --accent-primary-hover: #B56A3C;
-  --accent-secondary: #6FA88A;
-  --accent-info: #5B8DBE;
+  --accent-primary: #C36E39;
+  --accent-primary-hover: #AA5B2E;
+  --accent-primary-gradient: linear-gradient(135deg, #E28F5A, #AA5B2E);
+  --accent-secondary: #589A74;
+  --accent-info: #4F86B0;
 
   /* High Contrast Text */
-  --text-primary: #1F2229;
-  --text-secondary: #5B5F6B;
+  --text-primary: #1A1C23;
+  --text-secondary: #5C6275;
 
-  /* Semantic Alerts (Flat, High Contrast) */
-  --status-error: #C0392B;
-  --status-warning: #C98A2C;
-  --status-success: #3E8E5A;
-  --status-info: #2E6DA4;
+  /* Semantic Alerts */
+  --status-error: #D32F2F;
+  --status-warning: #ED6C02;
+  --status-success: #2E7D32;
+  --status-info: #0288D1;
 
   /* Shadows (Light Mode Elevation) */
-  --elevation-raised-sm: 4px 4px 8px var(--shadow-dark), -4px -4px 8px var(--shadow-light);
-  --elevation-raised-md: 8px 8px 16px var(--shadow-dark), -8px -8px 16px var(--shadow-light);
-  --elevation-raised-lg: 12px 12px 24px var(--shadow-dark), -12px -12px 24px var(--shadow-light);
+  --elevation-raised-sm: 6px 6px 12px var(--shadow-dark), -6px -6px 12px var(--shadow-light);
+  --elevation-raised-md: 10px 10px 20px var(--shadow-dark), -10px -10px 20px var(--shadow-light);
+  --elevation-raised-lg: 16px 16px 32px var(--shadow-dark), -16px -16px 32px var(--shadow-light);
   
-  --elevation-pressed: inset 4px 4px 8px var(--shadow-dark-strong), inset -4px -4px 8px var(--shadow-light);
+  --elevation-pressed: inset 5px 5px 10px var(--shadow-dark-strong), inset -5px -5px 10px var(--shadow-light);
   --elevation-flat: none;
 
   /* Font Family */
   --font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: 'Outfit', sans-serif;
 }
 
 /* Dark Mode Tokens */
 .dark, [data-theme="dark"] {
-  --bg-base: #2B2F38;
-  --surface-raised: #2B2F38;
-  --shadow-light: #363B46;
-  --shadow-dark: #1E2127;
-  --shadow-dark-strong: #15171B;
+  --bg-base: #22262E;
+  --surface-raised: #22262E;
+  --shadow-light: #2D323E;
+  --shadow-dark: #171A20;
+  --shadow-dark-strong: #0F1115;
 
-  --text-primary: #EDEFF3;
-  --text-secondary: #A6ABB5;
+  --text-primary: #F3F4F6;
+  --text-secondary: #9CA3AF;
 
   /* Shadows (Dark Mode Elevation) */
-  --elevation-raised-sm: 4px 4px 8px var(--shadow-dark), -4px -4px 8px var(--shadow-light);
+  --elevation-raised-sm: 5px 5px 10px var(--shadow-dark), -5px -5px 10px var(--shadow-light);
   --elevation-raised-md: 8px 8px 16px var(--shadow-dark), -8px -8px 16px var(--shadow-light);
   --elevation-raised-lg: 12px 12px 24px var(--shadow-dark), -12px -12px 24px var(--shadow-light);
   
-  --elevation-pressed: inset 4px 4px 8px var(--shadow-dark-strong), inset -4px -4px 8px var(--shadow-light);
+  --elevation-pressed: inset 5px 5px 10px var(--shadow-dark-strong), inset -5px -5px 10px var(--shadow-light);
 }
 
 /* Base resets & typography */
@@ -62,7 +64,8 @@
   margin: 0;
   padding: 0;
   font-family: var(--font-family);
-  user-select: none; /* Ideal for POS/KDS touchscreen layouts */
+  user-select: none;
+  transition: background-color 0.25s ease, color 0.25s ease;
 }
 
 body {
@@ -70,7 +73,65 @@ body {
   color: var(--text-primary);
   font-size: 16px;
   line-height: 1.5;
-  transition: background-color 0.3s ease, color 0.3s ease;
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--shadow-dark-strong);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent-primary);
+}
+
+/* Glassmorphism Styles */
+.glass-surface {
+  background: rgba(240, 242, 246, 0.65) !important;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.45) !important;
+}
+.dark .glass-surface {
+  background: rgba(34, 38, 46, 0.65) !important;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.05) !important;
+}
+
+/* Animations */
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes slide-up {
+  from { transform: translateY(16px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@keyframes modal-pop {
+  from { transform: scale(0.93) translateY(20px); opacity: 0; }
+  to { transform: scale(1) translateY(0); opacity: 1; }
+}
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(211, 47, 47, 0.4); }
+  70% { box-shadow: 0 0 0 10px rgba(211, 47, 47, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(211, 47, 47, 0); }
+}
+
+.animate-fade-in {
+  animation: fade-in 0.35s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+.animate-slide-up {
+  animation: slide-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.animate-pulse-ring {
+  animation: pulse-ring 2s cubic-bezier(0.25, 0, 0, 1) infinite;
 }
 
 /* Neomorphic Utilities */
@@ -78,17 +139,14 @@ body {
   box-shadow: var(--elevation-raised-sm);
   border-radius: 12px;
 }
-
 .raised-md {
   box-shadow: var(--elevation-raised-md);
   border-radius: 16px;
 }
-
 .raised-lg {
   box-shadow: var(--elevation-raised-lg);
   border-radius: 24px;
 }
-
 .pressed {
   box-shadow: var(--elevation-pressed);
 }
@@ -97,21 +155,26 @@ body {
 .neo-card {
   background-color: var(--surface-raised);
   box-shadow: var(--elevation-raised-sm);
-  border-radius: 12px;
-  padding: 16px;
+  border-radius: 16px;
+  padding: 20px;
   border: none;
-  transition: all 0.2s ease;
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.neo-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--elevation-raised-md);
 }
 
 .neo-card.selected {
   box-shadow: var(--elevation-pressed);
+  transform: none;
   outline: 2px solid var(--accent-primary);
 }
 
 /* Neomorphic Input */
 .neo-input {
   width: 100%;
-  padding: 12px 16px;
+  padding: 14px 18px;
   border: none;
   border-radius: 12px;
   background-color: var(--surface-raised);
@@ -121,7 +184,6 @@ body {
   outline: none;
   transition: box-shadow 0.2s ease;
 }
-
 .neo-input:focus {
   box-shadow: var(--elevation-pressed), 0 0 0 2px var(--accent-info);
 }
@@ -140,19 +202,20 @@ body {
   background-color: var(--surface-raised);
   box-shadow: var(--elevation-raised-sm);
   color: var(--text-primary);
-  transition: all 0.15s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  transition: all 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.15);
   outline: none;
 }
-
+.neo-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--elevation-raised-md);
+}
 .neo-btn:active {
   box-shadow: var(--elevation-pressed);
-  transform: scale(0.97);
+  transform: scale(0.97) translateY(0);
 }
-
 .neo-btn:focus-visible {
   outline: 2px solid var(--accent-info);
 }
-
 .neo-btn:disabled {
   opacity: 0.4;
   box-shadow: none;
@@ -160,25 +223,25 @@ body {
   transform: none;
 }
 
-/* Primary Button (Expresso Clay) */
+/* Primary Button */
 .neo-btn-primary {
   background-color: var(--surface-raised);
   color: var(--accent-primary);
   box-shadow: var(--elevation-raised-sm);
 }
 
-.neo-btn-primary:active {
-  color: var(--accent-primary-hover);
-}
-
-/* Accent Filled Button (For CTA and Touch Keypads) */
+/* Accent Filled Button (Tactile Gradients) */
 .neo-btn-accent {
-  background-color: var(--accent-primary);
-  color: #FFFFFF;
+  background: var(--accent-primary-gradient) !important;
+  color: #FFFFFF !important;
   box-shadow: var(--elevation-raised-sm);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.neo-btn-accent:hover {
+  filter: brightness(1.08);
 }
 .neo-btn-accent:active {
-  background-color: var(--accent-primary-hover);
+  box-shadow: var(--elevation-pressed);
 }
 
 /* Destructive Button */
@@ -199,12 +262,12 @@ body {
   justify-content: center;
   padding: 6px 12px;
   border-radius: 9999px;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   color: #FFFFFF;
   text-transform: uppercase;
+  letter-spacing: 0.5px;
 }
-
 .flat-badge-error { background-color: var(--status-error); }
 .flat-badge-warning { background-color: var(--status-warning); }
 .flat-badge-success { background-color: var(--status-success); }
@@ -218,13 +281,11 @@ body {
   height: 28px;
   cursor: pointer;
 }
-
 .neo-switch input {
   opacity: 0;
   width: 0;
   height: 0;
 }
-
 .neo-switch-slider {
   position: absolute;
   top: 0;
@@ -236,7 +297,6 @@ body {
   border-radius: 34px;
   transition: 0.3s;
 }
-
 .neo-switch-slider:before {
   position: absolute;
   content: "";
@@ -249,11 +309,9 @@ body {
   border-radius: 50%;
   transition: 0.3s;
 }
-
 input:checked + .neo-switch-slider {
   background-color: var(--accent-secondary);
 }
-
 input:checked + .neo-switch-slider:before {
   transform: translateX(24px);
   background-color: #FFFFFF;
@@ -266,11 +324,13 @@ input:checked + .neo-switch-slider:before {
   left: 0;
   width: 100vw;
   height: 100vh;
-  background: rgba(0, 0, 0, 0.4);
+  background: rgba(15, 17, 23, 0.45);
+  backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 1000;
+  animation: fade-in 0.2s ease-out;
 }
 
 /* Modals */
@@ -278,15 +338,14 @@ input:checked + .neo-switch-slider:before {
   background-color: var(--surface-raised);
   box-shadow: var(--elevation-raised-lg);
   border-radius: 24px;
-  padding: 24px;
+  padding: 28px;
   max-width: 500px;
   width: 90%;
-  animation: modal-pop 0.25s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  animation: modal-pop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
-
-@keyframes modal-pop {
-  from { transform: scale(0.9) translateY(20px); opacity: 0; }
-  to { transform: scale(1) translateY(0); opacity: 1; }
+.dark .neo-modal {
+  border: 1px solid rgba(255, 255, 255, 0.05);
 }
 
 /* Grid helper */
