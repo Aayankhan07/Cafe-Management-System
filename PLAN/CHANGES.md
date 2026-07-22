@@ -56,3 +56,21 @@ This document tracks all new design decisions, architectural changes, role permi
   - Extended `/api/menu` to accept `?include_archived=true`, allowing the Admin Dashboard to list soft-deleted/archived menu items.
 * **Interactive Restoration:**
   - Added **Restore Item** action controls in the Menu tab and registered `POST /api/menu/items/:id/restore` in the server routes.
+
+---
+
+## 6. Dynamic POS Billing & Checkout Reconciliation
+* **Dynamic Branch Tax Rate Routing:**
+  - Cashier verification returns their home branch's regional tax rate (`branch_tax_rate`). The POS frontend loads this dynamically into states to perform checkout tax computations instead of relying on a hardcoded 8% value.
+* **Checkout Balance Reconciliation:**
+  - POS client tracks the finalized backend-returned order total (`orderTotalMinor`) upon order placement. Split payments are applied directly against this balance to ensure split receipts align without rounding mismatches.
+
+---
+
+## 7. Transactional Loyalty Redemptions & Refund Transitions
+* **Atomic Loyalty Redemptions:**
+  - Wrapped loyalty account points deductions, loyalty ledger creation, and payment creation inside a Prisma transaction block (`$transaction`). If payment creation fails, the customer's points are automatically rolled back.
+* **Refund Order State Transition:**
+  - Reversing payments via the `/refund` endpoint transitions the order status to `'REFUNDED'`, satisfying the core state machine specifications (`COMPLETED` -> `REFUNDED`).
+* **Stock Alert Branch Scoping:**
+  - Manual stock adjustment alerts use `ingredient.branch_id` instead of `staff.branch_id` in the `inventory.low_stock` event payload, preventing cross-branch notification pollution when admins adjust records.
