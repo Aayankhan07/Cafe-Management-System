@@ -362,3 +362,164 @@ inventoryRouter.post('/ingredients', authenticate, requirePermission('inventory:
     });
   }
 });
+
+// 5. Supplier - List suppliers
+inventoryRouter.get('/suppliers', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  let branchId = req.query.branchId as string;
+  if (!branchId && req.staff) {
+    branchId = req.staff.branch_id;
+  }
+  try {
+    const suppliers = await prisma.supplier.findMany({
+      where: branchId ? { branch_id: branchId } : {},
+      orderBy: { name: 'asc' },
+    });
+    res.json({ suppliers });
+  } catch (err) {
+    console.error('List suppliers error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list suppliers.' } });
+  }
+});
+
+// 6. Supplier - Create supplier
+inventoryRouter.post('/suppliers', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { name, contact_info, branch_id } = req.body;
+  const targetBranchId = branch_id || req.staff!.branch_id;
+  if (!name) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'name is required.' } });
+  }
+  try {
+    const supplier = await prisma.supplier.create({
+      data: {
+        name,
+        contact_info: contact_info || '',
+        branch_id: targetBranchId,
+      },
+    });
+    res.json({ supplier });
+  } catch (err) {
+    console.error('Create supplier error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create supplier.' } });
+  }
+});
+
+// 7. Purchase Order - List purchase orders
+inventoryRouter.get('/purchase-orders', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  let branchId = req.query.branchId as string;
+  if (!branchId && req.staff) {
+    branchId = req.staff.branch_id;
+  }
+  try {
+    const pos = await prisma.purchaseOrder.findMany({
+      where: branchId ? { branch_id: branchId } : {},
+      include: {
+        supplier: true,
+        lines: {
+          include: {
+            ingredient: true,
+          },
+        },
+      },
+      orderBy: { id: 'desc' },
+    });
+    res.json({ purchase_orders: pos });
+  } catch (err) {
+    console.error('List PO error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list purchase orders.' } });
+  }
+});
+
+// 8. Purchase Order - Create draft PO
+inventoryRouter.post('/purchase-orders', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { supplier_id, branch_id, lines } = req.body;
+  const targetBranchId = branch_id || req.staff!.branch_id;
+  if (!supplier_id || !lines || !Array.isArray(lines)) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'supplier_id and lines array are required.' } });
+  }
+  try {
+    const po = await prisma.purchaseOrder.create({
+      data: {
+        branch_id: targetBranchId,
+        supplier_id,
+        status: 'draft',
+        lines: {
+          create: lines.map(line => ({
+            ingredient_id: line.ingredient_id,
+            qty_ordered: parseFloat(line.qty_ordered),
+            qty_received: 0,
+            unit_cost_minor: parseInt(line.unit_cost_minor),
+          })),
+        },
+      },
+      include: {
+        lines: true,
+      },
+    });
+    res.json({ purchase_order: po });
+  } catch (err) {
+    console.error('Create PO error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create purchase order.' } });
+  }
+});
+
+// 9. Purchase Order - Submit PO
+inventoryRouter.post('/purchase-orders/:id/submit', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const po = await prisma.purchaseOrder.update({
+      where: { id: req.params.id },
+      data: { status: 'ordered' },
+    });
+    res.json({ purchase_order: po });
+  } catch (err) {
+    console.error('Submit PO error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to submit purchase order.' } });
+  }
+});
+
+// 10. Purchase Order - Receive PO and add stock movements
+inventoryRouter.post('/purchase-orders/:id/receive', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const poId = req.params.id;
+  try {
+    const po = await prisma.purchaseOrder.findUnique({
+      where: { id: poId },
+      include: { lines: true },
+    });
+
+    if (!po || po.status !== 'ordered') {
+      return res.status(400).json({
+        error: { code: 'INVALID_STATUS', message: 'Purchase order is not in ordered state.' },
+      });
+    }
+
+    const updatedPo = await prisma.$transaction(async (tx) => {
+      const updated = await tx.purchaseOrder.update({
+        where: { id: poId },
+        data: { status: 'received' },
+      });
+
+      for (const line of po.lines) {
+        await tx.purchaseOrderLine.update({
+          where: { id: line.id },
+          data: { qty_received: line.qty_ordered },
+        });
+
+        await tx.stockMovement.create({
+          data: {
+            branch_id: po.branch_id,
+            ingredient_id: line.ingredient_id,
+            delta_qty: line.qty_ordered,
+            reason: 'receiving',
+            reference_id: line.id,
+            created_by: req.staff!.id,
+          },
+        });
+      }
+      return updated;
+    });
+
+    res.json({ purchase_order: updatedPo });
+  } catch (err) {
+    console.error('Receive PO error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to receive purchase order.' } });
+  }
+});
