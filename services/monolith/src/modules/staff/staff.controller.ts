@@ -372,6 +372,43 @@ staffRouter.get('/till/active/:terminalId', authenticate, async (req: Authentica
   }
 });
 
+// 7. Get Expected Cash in Till Session
+staffRouter.get('/till/expected/:sessionId', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { sessionId } = req.params;
+  try {
+    const session = await prisma.tillSession.findUnique({
+      where: { id: sessionId },
+    });
+
+    if (!session) {
+      return res.status(404).json({
+        error: { code: 'SESSION_NOT_FOUND', message: 'Till session not found.' },
+      });
+    }
+
+    const cashPayments = await prisma.payment.findMany({
+      where: {
+        order: {
+          terminal_id: session.terminal_id,
+          created_at: { gte: session.opened_at },
+        },
+        method: 'cash',
+        status: 'captured',
+      },
+    });
+
+    const cashReceived = cashPayments.reduce((sum, p) => sum + p.amount_minor, 0);
+    const expectedMinor = session.opening_float_minor + cashReceived;
+
+    res.json({ expected_minor: expectedMinor });
+  } catch (err) {
+    console.error('Fetch expected cash error:', err);
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Failed to fetch expected cash.' },
+    });
+  }
+});
+
 // 8. List Employees (Branch scoped for Manager, Global/Scoped for Owner)
 staffRouter.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
   try {
