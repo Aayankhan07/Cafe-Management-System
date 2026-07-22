@@ -351,7 +351,7 @@ export default function App() {
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                          <div style={{ color: '#EDEFF3', fontSize: '15px' }}>{item.quantity}x {item.menu_item.name}</div>
+                          <div style={{ color: '#EDEFF3', fontSize: '15px' }}>{item.quantity}x {item.menu_item?.name || 'Unknown'}</div>
                           <Badge
                             type={
                               item.item_status === 'served'
