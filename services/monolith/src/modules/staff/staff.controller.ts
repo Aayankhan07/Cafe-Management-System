@@ -409,6 +409,42 @@ staffRouter.get('/till/expected/:sessionId', authenticate, async (req: Authentic
   }
 });
 
+// 7b. Get Checkout History for Till Drawer Session
+staffRouter.get('/till/history/:sessionId', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  const { sessionId } = req.params;
+  try {
+    const session = await prisma.tillSession.findUnique({
+      where: { id: sessionId },
+    });
+
+    if (!session) {
+      return res.status(404).json({
+        error: { code: 'SESSION_NOT_FOUND', message: 'Till session not found.' },
+      });
+    }
+
+    // Find all completed orders on this terminal during this session
+    const orders = await prisma.order.findMany({
+      where: {
+        terminal_id: session.terminal_id,
+        created_at: { gte: session.opened_at },
+        status: 'COMPLETED',
+      },
+      include: {
+        payments: true,
+      },
+      orderBy: { created_at: 'desc' },
+    });
+
+    res.json({ orders });
+  } catch (err) {
+    console.error('Fetch expected checkout history error:', err);
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Failed to fetch till session history.' },
+    });
+  }
+});
+
 // 8. List Employees (Branch scoped for Manager, Global/Scoped for Owner)
 staffRouter.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
   try {
