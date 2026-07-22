@@ -78,3 +78,25 @@ This document tracks all new design decisions, architectural changes, role permi
   - Reversing payments via the `/refund` endpoint transitions the order status to `'REFUNDED'`, satisfying the core state machine specifications (`COMPLETED` -> `REFUNDED`).
 * **Stock Alert Branch Scoping:**
   - Manual stock adjustment alerts use `ingredient.branch_id` instead of `staff.branch_id` in the `inventory.low_stock` event payload, preventing cross-branch notification pollution when admins adjust records.
+
+---
+
+## 8. Premium Application Upgrades & Live Interactivity
+* **Interactive HQ Sales Dashboard Visuals:**
+  - Designed and embedded custom SVG visualization charts in the Owner's Admin Dashboard Analytics panel:
+    - **Hourly Sales Trend:** A bar chart grouped by time blocks showing sales revenues dynamically updated from the transaction database.
+    - **Order Ticket Type Mix:** An SVG segment Donut chart visualizing takeaways vs. dine-ins percentage ratios.
+* **Centralized Coupon & Campaign Manager (Track B):**
+  - Added new Coupon CRUD endpoints (`GET /api/orders/coupons/list`, `POST /api/orders/coupons/create`, and `POST /api/orders/coupons/delete/:id`) in the monolith.
+  - Built an Admin Dashboard interface with code entry, percent vs. amount discount selectors, and campaign usage limits.
+* **Supplier Purchase Order (PO) Logistics (Track C):**
+  - Added supplier registry (`/inventory/suppliers`) and PO CRUD routes (`/inventory/purchase-orders`) in the backend.
+  - Created a transactional PO reception routine that updates line statuses and logs `receiving` stock movements to increment physical ingredient balances in real-time.
+  - Added an interactive PO compiler modal and active PO lifecycle manager inside the Admin Dashboard.
+* **Self-Service Customer Loyalty Portal (Track E):**
+  - Programmed a responsive, single-page dark-themed customer-facing portal rendered at `http://localhost:4000/loyalty`.
+  - Customers can lookup points balances, tier standings (Bronze, Silver, Gold), and retrieve order histories dynamically.
+* **KDS Sound Chime Notifications (Track D):**
+  - Programmed a dual-tone synthetic chime using the HTML5 Web Audio API (`AudioContext`) that alerts kitchen staff whenever a new order is completed or prepared at the registers.
+* **KDS Live Pulse Warnings (Track D):**
+  - Styled visual alerts for pending kitchen tickets. Late tickets (5+ minutes) get warning amber borders with smooth hover pulses, and overdue tickets (10+ minutes) get red borders with rapid pulsating drop-shadow glows to focus kitchen throughput.
