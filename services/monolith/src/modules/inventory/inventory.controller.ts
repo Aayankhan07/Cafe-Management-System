@@ -257,7 +257,7 @@ inventoryRouter.post('/adjust', authenticate, requirePermission('inventory:adjus
     const currentStock = await getIngredientStock(ingredient_id);
     if (currentStock < ingredient.reorder_point) {
       eventBus.publish('inventory.low_stock', {
-        branchId: staff.branch_id,
+        branchId: ingredient.branch_id,
         ingredientId: ingredient_id,
         name: ingredient.name,
         currentStock,
