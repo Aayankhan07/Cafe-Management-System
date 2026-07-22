@@ -56,7 +56,7 @@ export default function App() {
   const [staffProfile, setStaffProfile] = useState<any>(null);
 
   // Active View
-  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches' | 'staff'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches' | 'staff' | 'coupons' | 'purchase_orders'>('analytics');
 
   // View States
   const [kpis, setKpis] = useState<KPIS | null>(null);
@@ -66,6 +66,26 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [branches, setBranches] = useState<any[]>([]);
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
+
+  const [coupons, setCoupons] = useState<any[]>([]);
+  const [purchaseOrders, setPurchaseOrders] = useState<any[]>([]);
+  const [suppliers, setSuppliers] = useState<any[]>([]);
+  
+  // Coupon modals and forms
+  const [isAddingCoupon, setIsAddingCoupon] = useState(false);
+  const [newCouponCode, setNewCouponCode] = useState('');
+  const [newCouponType, setNewCouponType] = useState<'percentage' | 'amount'>('percentage');
+  const [newCouponValue, setNewCouponValue] = useState('10');
+  const [newCouponLimit, setNewCouponLimit] = useState('100');
+
+  // Supplier PO modals and forms
+  const [isAddingSupplier, setIsAddingSupplier] = useState(false);
+  const [newSupplierName, setNewSupplierName] = useState('');
+  const [newSupplierContact, setNewSupplierContact] = useState('');
+
+  const [isAddingPO, setIsAddingPO] = useState(false);
+  const [newPOSupplierId, setNewPOSupplierId] = useState('');
+  const [newPOLines, setNewPOLines] = useState<any[]>([{ ingredient_id: '', qty_ordered: '100', unit_cost_minor: '1000' }]);
 
   // Stock Adjustment Modal
   const [isAdjustingStock, setIsAdjustingStock] = useState<Ingredient | null>(null);
@@ -145,6 +165,308 @@ export default function App() {
       fetchBranches(token || '');
     } else if (activeTab === 'staff') {
       fetchStaffList();
+    } else if (activeTab === 'coupons') {
+      fetchCoupons();
+    } else if (activeTab === 'purchase_orders') {
+      fetchPurchaseOrders();
+      fetchSuppliers();
+      fetchIngredients();
+    }
+  };
+
+  const getHourlySalesData = () => {
+    const hours = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]; // 8 AM to 7 PM
+    const hourlyRevenue = hours.map(hr => {
+      const total = orders
+        .filter(ord => {
+          const date = new Date(ord.created_at);
+          return date.getHours() === hr && ord.status === 'COMPLETED';
+        })
+        .reduce((sum, ord) => sum + ord.total_minor, 0);
+      return { hour: hr, revenue: total / 100 };
+    });
+    return hourlyRevenue;
+  };
+
+  const getOrderTypeData = () => {
+    const takeaway = orders.filter(o => o.order_type === 'takeaway').length;
+    const dineIn = orders.filter(o => o.order_type === 'dine_in').length;
+    const total = takeaway + dineIn || 1;
+    return {
+      takeaway,
+      dineIn,
+      takeawayPercent: Math.round((takeaway / total) * 100),
+      dineInPercent: Math.round((dineIn / total) * 100),
+    };
+  };
+
+  const renderHourlySalesChart = () => {
+    const data = getHourlySalesData();
+    const maxVal = Math.max(...data.map(x => x.revenue), 10);
+    return (
+      <svg viewBox="0 0 500 150" style={{ width: '100%', height: '100%' }}>
+        <line x1="40" y1="20" x2="480" y2="20" stroke="var(--shadow-dark)" strokeDasharray="3,3" />
+        <line x1="40" y1="70" x2="480" y2="70" stroke="var(--shadow-dark)" strokeDasharray="3,3" />
+        <line x1="40" y1="120" x2="480" y2="120" stroke="var(--shadow-dark)" />
+        
+        {data.map((d, idx) => {
+          const barHeight = (d.revenue / maxVal) * 90;
+          const x = 50 + idx * 35;
+          const y = 120 - barHeight;
+          return (
+            <g key={idx}>
+              <rect
+                x={x}
+                y={y}
+                width="22"
+                height={Math.max(barHeight, 2)}
+                rx="4"
+                fill="url(#barGradient)"
+                style={{ transition: 'all 0.3s ease', cursor: 'pointer' }}
+              >
+                <title>{`Hour: ${d.hour}:00, Sales: $${d.revenue.toFixed(2)}`}</title>
+              </rect>
+              <text x={x + 11} y="138" fontSize="9" textAnchor="middle" fill="var(--text-secondary)" fontWeight="600">
+                {d.hour >= 12 ? (d.hour === 12 ? '12p' : `${d.hour - 12}p`) : `${d.hour}a`}
+              </text>
+            </g>
+          );
+        })}
+        <defs>
+          <linearGradient id="barGradient" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--accent-primary)" />
+            <stop offset="100%" stopColor="rgba(209, 87, 65, 0.3)" />
+          </linearGradient>
+        </defs>
+      </svg>
+    );
+  };
+
+  const renderDonutChart = (typeData: { takeawayPercent: number, dineInPercent: number }) => {
+    const dineInDash = (typeData.dineInPercent / 100) * 188.4;
+    const takeawayDash = (typeData.takeawayPercent / 100) * 188.4;
+    return (
+      <svg viewBox="0 0 160 160" style={{ width: '120px', height: '120px' }}>
+        <circle cx="80" cy="80" r="30" fill="transparent" stroke="var(--shadow-dark)" strokeWidth="12" />
+        
+        {/* Dine-In Segment */}
+        {typeData.dineInPercent > 0 && (
+          <circle
+            cx="80"
+            cy="80"
+            r="30"
+            fill="transparent"
+            stroke="var(--accent-primary)"
+            strokeWidth="12"
+            strokeDasharray={`${dineInDash} 188.4`}
+            strokeDashoffset="0"
+            transform="rotate(-90 80 80)"
+            style={{ transition: 'all 0.4s ease' }}
+          />
+        )}
+        
+        {/* Takeaway Segment */}
+        {typeData.takeawayPercent > 0 && (
+          <circle
+            cx="80"
+            cy="80"
+            r="30"
+            fill="transparent"
+            stroke="var(--accent-info)"
+            strokeWidth="12"
+            strokeDasharray={`${takeawayDash} 188.4`}
+            strokeDashoffset={`-${dineInDash}`}
+            transform="rotate(-90 80 80)"
+            style={{ transition: 'all 0.4s ease' }}
+          />
+        )}
+      </svg>
+    );
+  };
+
+  const fetchCoupons = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/orders/coupons/list`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setCoupons(data.coupons || []);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const fetchSuppliers = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/inventory/suppliers?branchId=${selectedBranchId}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setSuppliers(data.suppliers || []);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const fetchPurchaseOrders = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/inventory/purchase-orders?branchId=${selectedBranchId}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setPurchaseOrders(data.purchase_orders || []);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleCreateCouponSubmit = async () => {
+    if (!newCouponCode || !newCouponValue) return;
+    const ruleVal = newCouponType === 'amount' 
+      ? Math.round(parseFloat(newCouponValue) * 100) 
+      : parseInt(newCouponValue);
+
+    try {
+      const res = await fetch(`${API_BASE}/orders/coupons/create`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          code: newCouponCode,
+          rules: { type: newCouponType, value: ruleVal },
+          usage_limit: parseInt(newCouponLimit) || 100,
+        })
+      });
+      if (res.ok) {
+        alert('Coupon created successfully!');
+        setIsAddingCoupon(false);
+        setNewCouponCode('');
+        setNewCouponValue('10');
+        fetchCoupons();
+      } else {
+        const data = await res.json();
+        alert(data.error?.message || 'Failed to create coupon.');
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleDeleteCoupon = async (couponId: string) => {
+    if (!confirm('Are you sure you want to expire/delete this coupon?')) return;
+    try {
+      const res = await fetch(`${API_BASE}/orders/coupons/delete/${couponId}`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        alert('Coupon expired.');
+        fetchCoupons();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleAddSupplierSubmit = async () => {
+    if (!newSupplierName) return;
+    try {
+      const res = await fetch(`${API_BASE}/inventory/suppliers`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          name: newSupplierName,
+          contact_info: newSupplierContact,
+          branch_id: selectedBranchId,
+        })
+      });
+      if (res.ok) {
+        alert('Supplier registered.');
+        setNewSupplierName('');
+        setNewSupplierContact('');
+        fetchSuppliers();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleCreatePOSubmit = async () => {
+    if (!newPOSupplierId) {
+      alert('Please select a supplier.');
+      return;
+    }
+    const filteredLines = newPOLines.filter(l => l.ingredient_id);
+    if (filteredLines.length === 0) {
+      alert('Please add at least one ingredient.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/inventory/purchase-orders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          supplier_id: newPOSupplierId,
+          branch_id: selectedBranchId,
+          lines: filteredLines,
+        })
+      });
+      if (res.ok) {
+        alert('Purchase Order draft saved!');
+        setIsAddingPO(false);
+        setNewPOSupplierId('');
+        setNewPOLines([{ ingredient_id: '', qty_ordered: '100', unit_cost_minor: '1000' }]);
+        fetchPurchaseOrders();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleSubmitPO = async (poId: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/inventory/purchase-orders/${poId}/submit`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        alert('PO submitted to Supplier!');
+        fetchPurchaseOrders();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleReceivePO = async (poId: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/inventory/purchase-orders/${poId}/receive`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        alert('PO received! Stocks automatically updated.');
+        fetchPurchaseOrders();
+      } else {
+        const data = await res.json();
+        alert(data.error?.message || 'Failed to receive PO.');
+      }
+    } catch (err) {
+      console.error(err);
     }
   };
 
@@ -766,6 +1088,36 @@ export default function App() {
                 Locations
               </Button>
             )}
+            {staffProfile?.role === 'admin' && (
+              <Button
+                onClick={() => setActiveTab('coupons')}
+                variant={activeTab === 'coupons' ? 'accent' : 'neutral'}
+                style={{
+                  justifyContent: 'flex-start',
+                  padding: '12px 16px',
+                  borderRadius: '12px',
+                  fontSize: '15px',
+                  borderLeft: activeTab === 'coupons' ? '4px solid #FFFFFF' : '4px solid transparent',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                Promo Coupons
+              </Button>
+            )}
+            <Button
+              onClick={() => setActiveTab('purchase_orders')}
+              variant={activeTab === 'purchase_orders' ? 'accent' : 'neutral'}
+              style={{
+                justifyContent: 'flex-start',
+                padding: '12px 16px',
+                borderRadius: '12px',
+                fontSize: '15px',
+                borderLeft: activeTab === 'purchase_orders' ? '4px solid #FFFFFF' : '4px solid transparent',
+                transition: 'all 0.2s ease'
+              }}
+            >
+              Purchase Orders
+            </Button>
             <Button
               onClick={() => setActiveTab('staff')}
               variant={activeTab === 'staff' ? 'accent' : 'neutral'}
@@ -863,6 +1215,45 @@ export default function App() {
                   <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>Order Void Rate</div>
                   <div style={{ fontSize: '32px', fontWeight: 700, color: kpis && kpis.void_rate_percentage > 5 ? 'var(--status-error)' : 'var(--text-primary)' }}>
                     {kpis?.void_rate_percentage || 0}%
+                  </div>
+                </Card>
+              </div>
+
+              {/* VISUAL CHARTS SECTION */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(350px, 1fr))', gap: '24px' }}>
+                {/* Chart 1: Sales Trend */}
+                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  <h4 style={{ fontSize: '15px', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Sales Performance Trend (Hourly)</h4>
+                  <div style={{ height: '160px', display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
+                    {renderHourlySalesChart()}
+                  </div>
+                </Card>
+                
+                {/* Chart 2: Order Type Split */}
+                <Card style={{ padding: '24px', display: 'flex', flexDirection: 'row', gap: '24px', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', flex: 1 }}>
+                    <h4 style={{ fontSize: '15px', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Order Ticket Type Mix</h4>
+                    <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 500 }}>Proportion of takeaways vs dine-in guests</span>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
+                      {(() => {
+                        const data = getOrderTypeData();
+                        return (
+                          <>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+                              <div style={{ width: '12px', height: '12px', borderRadius: '3px', backgroundColor: 'var(--accent-primary)' }} />
+                              <span>Dine-In ({data.dineInPercent}%)</span>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+                              <div style={{ width: '12px', height: '12px', borderRadius: '3px', backgroundColor: 'var(--accent-info)' }} />
+                              <span>Takeaway ({data.takeawayPercent}%)</span>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flex: 1, justifyContent: 'center' }}>
+                    {renderDonutChart(getOrderTypeData())}
                   </div>
                 </Card>
               </div>
@@ -1225,6 +1616,145 @@ export default function App() {
               </div>
             </Card>
           )}
+
+          {/* TAB 8: PROMO COUPONS */}
+          {activeTab === 'coupons' && (
+            <Card style={{ padding: '24px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Promo Coupon Campaign Manager</h3>
+                <div style={{ display: 'flex', gap: '12px' }}>
+                  <Button onClick={() => setIsAddingCoupon(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Create Promo Code</Button>
+                  <Button onClick={fetchCoupons} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
+                </div>
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '2px solid var(--shadow-dark)', color: 'var(--text-secondary)', height: '40px' }}>
+                      <th>Promo Code</th>
+                      <th>Type</th>
+                      <th>Value</th>
+                      <th>Usage Limit</th>
+                      <th>Redemptions</th>
+                      <th>Valid Range</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {coupons.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: 'center', padding: '20px', color: 'var(--text-secondary)' }}>No active promo codes.</td>
+                      </tr>
+                    ) : (
+                      coupons.map((c) => {
+                        let rulesObj: any = {};
+                        try { rulesObj = JSON.parse(c.rules); } catch {}
+                        return (
+                          <tr key={c.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)' }}>
+                            <td style={{ fontWeight: 700, letterSpacing: '0.5px', fontFamily: 'var(--font-display)' }}>{c.code}</td>
+                            <td style={{ textTransform: 'capitalize', fontWeight: 600 }}>{rulesObj.type || 'percentage'}</td>
+                            <td style={{ fontWeight: 600 }}>{rulesObj.type === 'amount' ? `$${(rulesObj.value / 100).toFixed(2)}` : `${rulesObj.value}%`}</td>
+                            <td>{c.usage_limit}</td>
+                            <td style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>{c.used_count}</td>
+                            <td style={{ fontSize: '13px' }}>{new Date(c.valid_from).toLocaleDateString()} - {new Date(c.valid_to).toLocaleDateString()}</td>
+                            <td>
+                              <Button
+                                onClick={() => handleDeleteCoupon(c.id)}
+                                variant="destructive"
+                                style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                              >
+                                Expire
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+
+          {/* TAB 9: PURCHASE ORDERS */}
+          {activeTab === 'purchase_orders' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+              <Card style={{ padding: '24px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                  <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Purchase Order Logistics</h3>
+                  <div style={{ display: 'flex', gap: '12px' }}>
+                    <Button onClick={() => setIsAddingSupplier(true)} style={{ padding: '6px 12px', fontSize: '13px' }}>Manage Suppliers</Button>
+                    <Button onClick={() => setIsAddingPO(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Draft PO</Button>
+                    <Button onClick={fetchPurchaseOrders} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
+                  </div>
+                </div>
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                    <thead>
+                      <tr style={{ borderBottom: '2px solid var(--shadow-dark)', color: 'var(--text-secondary)', height: '40px' }}>
+                        <th>PO Code</th>
+                        <th>Supplier</th>
+                        <th>Status</th>
+                        <th>Items Summary</th>
+                        <th>Intake Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {purchaseOrders.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} style={{ textAlign: 'center', padding: '20px', color: 'var(--text-secondary)' }}>No purchase orders logged.</td>
+                        </tr>
+                      ) : (
+                        purchaseOrders.map((po) => {
+                          const itemsSummary = po.lines.map((l: any) => `${l.ingredient?.name || 'Item'} (${l.qty_ordered}${l.ingredient?.unit || ''})`).join(', ');
+                          return (
+                            <tr key={po.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)' }}>
+                              <td style={{ fontSize: '14px', fontFamily: 'monospace' }}>{po.id.slice(0, 8).toUpperCase()}</td>
+                              <td style={{ fontWeight: 600 }}>{po.supplier?.name || 'Supplier'}</td>
+                              <td>
+                                <Badge
+                                  type={po.status === 'received' ? 'success' : po.status === 'ordered' ? 'warning' : 'info'}
+                                  label={po.status}
+                                  style={{ fontSize: '11px', padding: '3px 8px' }}
+                                />
+                              </td>
+                              <td style={{ fontSize: '13px', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{itemsSummary}</td>
+                              <td style={{ fontSize: '13px' }}>
+                                {po.status === 'received' ? '100% Received' : '0% Pending Intake'}
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: '8px' }}>
+                                  {po.status === 'draft' && (
+                                    <Button
+                                      onClick={() => handleSubmitPO(po.id)}
+                                      variant="accent"
+                                      style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                    >
+                                      Submit Order
+                                    </Button>
+                                  )}
+                                  {po.status === 'ordered' && (
+                                    <Button
+                                      onClick={() => handleReceivePO(po.id)}
+                                      variant="accent"
+                                      style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px', background: 'linear-gradient(135deg, #589A74, #3E6E52)', border: 'none' }}
+                                    >
+                                      Receive Intake
+                                    </Button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </Card>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1398,6 +1928,194 @@ export default function App() {
 
           <Button variant="accent" onClick={handleAddMenuItemSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Create Menu Item
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Create Promo Code Modal */}
+      <Modal
+        isOpen={isAddingCoupon}
+        onClose={() => setIsAddingCoupon(false)}
+        title="Create New Promo Code"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label="Promo Code (Caps/Digits)"
+            value={newCouponCode}
+            onChange={(e) => setNewCouponCode(e.target.value)}
+            placeholder="e.g. COFFEE10"
+          />
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Discount Type</label>
+            <div style={{ display: 'flex', gap: '12px' }}>
+              {['percentage', 'amount'].map((t) => (
+                <Button
+                  key={t}
+                  onClick={() => setNewCouponType(t as any)}
+                  variant={newCouponType === t ? 'accent' : 'neutral'}
+                  style={{ flex: 1, textTransform: 'capitalize' }}
+                >
+                  {t}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <Input
+            label={newCouponType === 'amount' ? 'Discount Amount ($)' : 'Discount Percentage (%)'}
+            type="number"
+            value={newCouponValue}
+            onChange={(e) => setNewCouponValue(e.target.value)}
+            placeholder="e.g. 10"
+          />
+          <Input
+            label="Campaign Usage Limit"
+            type="number"
+            value={newCouponLimit}
+            onChange={(e) => setNewCouponLimit(e.target.value)}
+            placeholder="e.g. 100"
+          />
+          <Button variant="accent" onClick={handleCreateCouponSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Publish Campaign
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Manage Suppliers Modal */}
+      <Modal
+        isOpen={isAddingSupplier}
+        onClose={() => setIsAddingSupplier(false)}
+        title="Supplier Directory"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0', minWidth: '400px' }}>
+          <Card style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <h4 style={{ fontSize: '14px', fontWeight: 700, margin: 0 }}>Register New Supplier</h4>
+            <Input
+              label="Supplier / Vendor Name"
+              value={newSupplierName}
+              onChange={(e) => setNewSupplierName(e.target.value)}
+              placeholder="e.g. Arabica Wholesale Corp"
+            />
+            <Input
+              label="Contact Info / Email / Phone"
+              value={newSupplierContact}
+              onChange={(e) => setNewSupplierContact(e.target.value)}
+              placeholder="e.g. sales@arabica.com"
+            />
+            <Button variant="accent" onClick={handleAddSupplierSubmit} style={{ height: '40px', fontWeight: 700 }}>
+              Add Supplier
+            </Button>
+          </Card>
+
+          <div style={{ fontWeight: 600, fontSize: '13px', color: 'var(--text-secondary)' }}>Registered Suppliers:</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '180px', overflowY: 'auto' }}>
+            {suppliers.length === 0 ? (
+              <div style={{ fontSize: '13px', color: 'var(--text-secondary)', textAlign: 'center' }}>No registered suppliers.</div>
+            ) : (
+              suppliers.map((s) => (
+                <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', backgroundColor: 'var(--bg-base)', borderRadius: '10px' }}>
+                  <span style={{ fontWeight: 700, fontSize: '14px' }}>{s.name}</span>
+                  <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{s.contact_info}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      {/* Draft Purchase Order Modal */}
+      <Modal
+        isOpen={isAddingPO}
+        onClose={() => setIsAddingPO(false)}
+        title="Draft Supply Purchase Order"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0', minWidth: '420px' }}>
+          <div>
+            <label style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Select Vendor</label>
+            <select
+              value={newPOSupplierId}
+              onChange={(e) => setNewPOSupplierId(e.target.value)}
+              style={{
+                width: '100%',
+                height: '44px',
+                borderRadius: '12px',
+                padding: '0 12px',
+                border: 'none',
+                backgroundColor: 'var(--bg-base)',
+                color: 'var(--text-primary)',
+                boxShadow: 'inset var(--shadow-dark)',
+                fontSize: '14px',
+                outline: 'none'
+              }}
+            >
+              <option value="">-- Choose Supplier --</option>
+              {suppliers.map((s) => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </select>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600, fontSize: '13px', color: 'var(--text-secondary)' }}>
+            <span>Order Lines Items:</span>
+            <Button onClick={() => setNewPOLines([...newPOLines, { ingredient_id: '', qty_ordered: '100', unit_cost_minor: '1000' }])} style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '8px' }}>+ Add Row</Button>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '180px', overflowY: 'auto' }}>
+            {newPOLines.map((line, idx) => (
+              <div key={idx} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <select
+                  value={line.ingredient_id}
+                  onChange={(e) => {
+                    const updated = [...newPOLines];
+                    updated[idx].ingredient_id = e.target.value;
+                    setNewPOLines(updated);
+                  }}
+                  style={{
+                    flex: 2,
+                    height: '38px',
+                    borderRadius: '8px',
+                    padding: '0 8px',
+                    border: 'none',
+                    backgroundColor: 'var(--bg-base)',
+                    color: 'var(--text-primary)',
+                    fontSize: '13px',
+                    outline: 'none'
+                  }}
+                >
+                  <option value="">-- Select Item --</option>
+                  {ingredients.map((ing) => (
+                    <option key={ing.id} value={ing.id}>{ing.name} ({ing.unit})</option>
+                  ))}
+                </select>
+
+                <Input
+                  type="number"
+                  value={line.qty_ordered}
+                  onChange={(e) => {
+                    const updated = [...newPOLines];
+                    updated[idx].qty_ordered = e.target.value;
+                    setNewPOLines(updated);
+                  }}
+                  placeholder="Qty"
+                  style={{ flex: 1, height: '38px' }}
+                />
+
+                <Input
+                  type="number"
+                  value={line.unit_cost_minor}
+                  onChange={(e) => {
+                    const updated = [...newPOLines];
+                    updated[idx].unit_cost_minor = e.target.value;
+                    setNewPOLines(updated);
+                  }}
+                  placeholder="Cost Cents"
+                  style={{ flex: 1.2, height: '38px' }}
+                />
+              </div>
+            ))}
+          </div>
+
+          <Button variant="accent" onClick={handleCreatePOSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Save Draft PO
           </Button>
         </div>
       </Modal>
