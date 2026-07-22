@@ -64,6 +64,10 @@ This document tracks all new design decisions, architectural changes, role permi
   - Cashier verification returns their home branch's regional tax rate (`branch_tax_rate`). The POS frontend loads this dynamically into states to perform checkout tax computations instead of relying on a hardcoded 8% value.
 * **Checkout Balance Reconciliation:**
   - POS client tracks the finalized backend-returned order total (`orderTotalMinor`) upon order placement. Split payments are applied directly against this balance to ensure split receipts align without rounding mismatches.
+* **Dynamic Expected Cash Float Prompt:**
+  - Reconciles cash drawer counts by querying `GET /api/staff/till/expected/:sessionId` on close shift, pre-filling the counted input prompt with the computed expected float + cash receipts balance, and displaying it dynamically.
+* **Shift Checkout History Panel:**
+  - Added a **View History** button in the header of the POS terminal. Cashiers can click this button to review their shift's order checkout history, including order number, order type, timestamp, payment method, and total sales volume.
 
 ---
 
