@@ -765,8 +765,9 @@ describe('CaféOS Monolith Integrations', () => {
   // Test 16: Loyalty transaction rollback safety
   it('should roll back loyalty points deductions if payment creation fails within the transaction', async () => {
     // 1. Create a customer and loyalty account
+    const company = await prisma.company.findFirst();
     const customer = await prisma.customer.create({
-      data: { company_id: company.id, name: 'Tx Customer' },
+      data: { company_id: company!.id, name: 'Tx Customer', contact_hashed: 'hash_here' },
     });
     const loyaltyAcct = await prisma.loyaltyAccount.create({
       data: { customer_id: customer.id, points_balance: 500 },
@@ -775,7 +776,7 @@ describe('CaféOS Monolith Integrations', () => {
     // We will attempt to run a transaction that tries to create a payment with a duplicate idempotency key,
     // which will fail, triggering transaction rollback.
     const order = await prisma.order.create({
-      data: { branch_id: testBranchId, order_type: 'takeaway', status: 'DRAFT', customer_id: customer.id },
+      data: { branch_id: testBranchId, order_type: 'takeaway', status: 'DRAFT', customer_id: customer.id, terminal_id: testTerminalId },
     });
 
     // Create a dummy payment to conflict with the idempotency key
@@ -824,7 +825,7 @@ describe('CaféOS Monolith Integrations', () => {
   // Test 17: Refund status transition to REFUNDED
   it('should transition order status to REFUNDED when a captured payment is reversed', async () => {
     const order = await prisma.order.create({
-      data: { branch_id: testBranchId, order_type: 'dine_in', status: 'COMPLETED' },
+      data: { branch_id: testBranchId, order_type: 'dine_in', status: 'COMPLETED', terminal_id: testTerminalId },
     });
 
     const payment = await prisma.payment.create({
