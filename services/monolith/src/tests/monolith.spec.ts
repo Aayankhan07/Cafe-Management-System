@@ -855,4 +855,88 @@ describe('CaféOS Monolith Integrations', () => {
     await prisma.payment.deleteMany({ where: { order_id: order.id } });
     await prisma.order.delete({ where: { id: order.id } });
   });
+
+  // Test 18: Purchase Order replenishment flow
+  it('should process purchase order receipt and increment ingredient stocks', async () => {
+    // 1. Create a test supplier
+    const supplier = await prisma.supplier.create({
+      data: { name: 'Acme Coffee Beans', contact_info: 'acme@beans.com', branch_id: testBranchId },
+    });
+
+    // 2. Create a test ingredient
+    const ingredient = await prisma.ingredient.create({
+      data: { name: 'Ecuadorian Dark roast', unit: 'kg', reorder_point: 5, reorder_qty: 20, branch_id: testBranchId },
+    });
+
+    // 3. Create a draft PO
+    const po = await prisma.purchaseOrder.create({
+      data: {
+        branch_id: testBranchId,
+        supplier_id: supplier.id,
+        status: 'draft',
+        lines: {
+          create: [
+            { ingredient_id: ingredient.id, qty_ordered: 15, qty_received: 0, unit_cost_minor: 1200 },
+          ],
+        },
+      },
+      include: { lines: true },
+    });
+
+    expect(po.status).toBe('draft');
+    expect(po.lines.length).toBe(1);
+
+    // 4. Submit PO (Transition to ordered)
+    await prisma.purchaseOrder.update({
+      where: { id: po.id },
+      data: { status: 'ordered' },
+    });
+
+    // 5. Receive PO & apply stock movements transactionally
+    await prisma.$transaction(async (tx) => {
+      await tx.purchaseOrder.update({
+        where: { id: po.id },
+        data: { status: 'received' },
+      });
+
+      for (const line of po.lines) {
+        await tx.purchaseOrderLine.update({
+          where: { id: line.id },
+          data: { qty_received: line.qty_ordered },
+        });
+
+        await tx.stockMovement.create({
+          data: {
+            branch_id: testBranchId,
+            ingredient_id: line.ingredient_id,
+            delta_qty: line.qty_ordered,
+            reason: 'receiving',
+            reference_id: line.id,
+            created_by: 'system-test',
+          },
+        });
+      }
+    });
+
+    // 6. Verify PO status is received and stock movements exist
+    const checkPo = await prisma.purchaseOrder.findUnique({
+      where: { id: po.id },
+      include: { lines: true },
+    });
+    expect(checkPo?.status).toBe('received');
+    expect(checkPo?.lines[0].qty_received).toBe(15);
+
+    const movements = await prisma.stockMovement.findMany({
+      where: { ingredient_id: ingredient.id, reason: 'receiving' },
+    });
+    expect(movements.length).toBe(1);
+    expect(movements[0].delta_qty).toBe(15);
+
+    // Clean up
+    await prisma.stockMovement.deleteMany({ where: { ingredient_id: ingredient.id } });
+    await prisma.purchaseOrderLine.deleteMany({ where: { purchase_order_id: po.id } });
+    await prisma.purchaseOrder.delete({ where: { id: po.id } });
+    await prisma.ingredient.delete({ where: { id: ingredient.id } });
+    await prisma.supplier.delete({ where: { id: supplier.id } });
+  });
 });
