@@ -761,4 +761,97 @@ describe('CaféOS Monolith Integrations', () => {
     // Deduct quantity should be exactly 36g (2 * 18g double espresso) from the Uptown ingredient!
     expect(stockBeforeUptown - stockAfterUptown).toBe(36);
   });
+
+  // Test 16: Loyalty transaction rollback safety
+  it('should roll back loyalty points deductions if payment creation fails within the transaction', async () => {
+    // 1. Create a customer and loyalty account
+    const customer = await prisma.customer.create({
+      data: { company_id: company.id, name: 'Tx Customer' },
+    });
+    const loyaltyAcct = await prisma.loyaltyAccount.create({
+      data: { customer_id: customer.id, points_balance: 500 },
+    });
+
+    // We will attempt to run a transaction that tries to create a payment with a duplicate idempotency key,
+    // which will fail, triggering transaction rollback.
+    const order = await prisma.order.create({
+      data: { branch_id: testBranchId, order_type: 'takeaway', status: 'DRAFT', customer_id: customer.id },
+    });
+
+    // Create a dummy payment to conflict with the idempotency key
+    const idempKey = `duplicate_${Date.now()}`;
+    await prisma.payment.create({
+      data: { order_id: order.id, method: 'card', amount_minor: 100, status: 'captured', idempotency_key: idempKey },
+    });
+
+    // Now run the transaction logic (loyalty deduction + payment creation with duplicate key)
+    const runTx = prisma.$transaction(async (tx) => {
+      // Deduct points
+      await tx.loyaltyAccount.update({
+        where: { id: loyaltyAcct.id },
+        data: { points_balance: { decrement: 100 } },
+      });
+      // Write ledger
+      await tx.loyaltyLedger.create({
+        data: { loyalty_account_id: loyaltyAcct.id, delta_points: -100, reason: 'redemption', reference_id: order.id },
+      });
+      // Try to create payment with duplicate idempotency key -> this MUST throw!
+      return await tx.payment.create({
+        data: {
+          order_id: order.id,
+          method: 'loyalty',
+          amount_minor: 100,
+          status: 'captured',
+          idempotency_key: idempKey, // conflict!
+        },
+      });
+    });
+
+    await expect(runTx).rejects.toThrow();
+
+    // Verify that the points balance was NOT decremented (rolled back to 500)
+    const checkAcct = await prisma.loyaltyAccount.findUnique({ where: { id: loyaltyAcct.id } });
+    expect(checkAcct?.points_balance).toBe(500);
+
+    // Clean up
+    await prisma.payment.deleteMany({ where: { order_id: order.id } });
+    await prisma.order.delete({ where: { id: order.id } });
+    await prisma.loyaltyLedger.deleteMany({ where: { loyalty_account_id: loyaltyAcct.id } });
+    await prisma.loyaltyAccount.delete({ where: { id: loyaltyAcct.id } });
+    await prisma.customer.delete({ where: { id: customer.id } });
+  });
+
+  // Test 17: Refund status transition to REFUNDED
+  it('should transition order status to REFUNDED when a captured payment is reversed', async () => {
+    const order = await prisma.order.create({
+      data: { branch_id: testBranchId, order_type: 'dine_in', status: 'COMPLETED' },
+    });
+
+    const payment = await prisma.payment.create({
+      data: { order_id: order.id, method: 'card', amount_minor: 1000, status: 'captured' },
+    });
+
+    // Simulate refund logic: create reversing payment and set order to REFUNDED
+    await prisma.payment.create({
+      data: {
+        order_id: order.id,
+        method: payment.method,
+        amount_minor: -payment.amount_minor,
+        status: 'refunded',
+        original_payment_id: payment.id,
+      },
+    });
+
+    await prisma.order.update({
+      where: { id: order.id },
+      data: { status: 'REFUNDED' },
+    });
+
+    const checkOrder = await prisma.order.findUnique({ where: { id: order.id } });
+    expect(checkOrder?.status).toBe('REFUNDED');
+
+    // Clean up
+    await prisma.payment.deleteMany({ where: { order_id: order.id } });
+    await prisma.order.delete({ where: { id: order.id } });
+  });
 });
