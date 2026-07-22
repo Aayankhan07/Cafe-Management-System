@@ -87,6 +87,29 @@ export default function App() {
     }
   };
 
+  const playChime = () => {
+    try {
+      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const playTone = (freq: number, startTime: number, duration: number) => {
+        const osc = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, startTime);
+        gainNode.gain.setValueAtTime(0.15, startTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+        osc.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        osc.start(startTime);
+        osc.stop(startTime + duration);
+      };
+      const now = audioCtx.currentTime;
+      playTone(659.25, now, 0.4);
+      playTone(987.77, now + 0.12, 0.5);
+    } catch (err) {
+      console.error('Audio chime failed:', err);
+    }
+  };
+
   const connectWebSocket = () => {
     const ws = new WebSocket(WS_BASE);
 
@@ -98,6 +121,11 @@ export default function App() {
     ws.onmessage = (event) => {
       const payload = JSON.parse(event.data);
       console.log('[KDS WS] Message received:', payload);
+
+      // Play pleasant synthesized chime when a new order is received
+      if (payload.type === 'order.placed') {
+        playChime();
+      }
 
       // Refresh active orders when a new order is placed, updated, or paid
       if (
@@ -207,7 +235,7 @@ export default function App() {
       statusText = 'LATE';
     }
 
-    return { timeText, badgeType, statusText, overdue: elapsedSeconds >= 600 };
+    return { timeText, badgeType, statusText, overdue: elapsedSeconds >= 600, late: elapsedSeconds >= 300 && elapsedSeconds < 600 };
   };
 
   const filteredOrders = getFilteredOrders();
@@ -289,20 +317,26 @@ export default function App() {
             return (
               <Card
                 key={order.id}
-                className={timeReport.overdue ? 'animate-pulse-ring' : ''}
+                className={timeReport.overdue ? 'animate-pulse-ring' : timeReport.late ? 'animate-pulse' : ''}
                 style={{
                   width: '320px',
                   flexShrink: 0,
                   backgroundColor: '#262A33',
                   border: timeReport.overdue
                     ? '2px solid var(--status-error)'
+                    : timeReport.late
+                    ? '2px solid var(--status-warning)'
                     : '1px solid rgba(255, 255, 255, 0.08)',
                   display: 'flex',
                   flexDirection: 'column',
                   maxHeight: '100%',
                   padding: '20px',
                   gap: '14px',
-                  boxShadow: 'var(--elevation-raised-sm)',
+                  boxShadow: timeReport.overdue
+                    ? '0 0 15px rgba(239, 68, 68, 0.4)'
+                    : timeReport.late
+                    ? '0 0 10px rgba(245, 158, 11, 0.3)'
+                    : 'var(--elevation-raised-sm)',
                   borderRadius: '20px',
                   transition: 'all 0.3s ease'
                 }}
