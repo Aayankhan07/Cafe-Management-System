@@ -42,7 +42,7 @@ staffRouter.post('/verify-pin', async (req, res) => {
 
     const staffBranch = await prisma.branch.findUnique({
       where: { id: matchedStaff.branch_id },
-      include: { terminals: true },
+      include: { terminals: true, region: true },
     });
 
     const token = generateToken({
@@ -59,6 +59,7 @@ staffRouter.post('/verify-pin', async (req, res) => {
         role: matchedStaff.role,
         branch_id: matchedStaff.branch_id,
         branch_name: staffBranch?.name || '',
+        branch_tax_rate: parseFloat(staffBranch?.region.tax_jurisdiction_default || '0.08'),
         terminals: staffBranch?.terminals || [],
         permissions,
       },
