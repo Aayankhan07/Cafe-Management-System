@@ -25,6 +25,321 @@ app.use('/api/inventory', inventoryRouter);
 app.use('/api/payments', paymentRouter);
 app.use('/api/reports', reportingRouter);
 
+// Loyalty Customer Lookup API
+app.get('/api/loyalty/lookup', async (req, res) => {
+  const query = req.query.query as string;
+  if (!query) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'Query parameter is required.' } });
+  }
+  try {
+    const customer = await prisma.customer.findFirst({
+      where: {
+        OR: [
+          { name: { contains: query } },
+          { contact_hashed: query }
+        ]
+      },
+      include: {
+        loyalty_account: true,
+        orders: {
+          take: 5,
+          orderBy: { created_at: 'desc' },
+          include: {
+            items: {
+              include: {
+                menu_item: true,
+              }
+            }
+          }
+        }
+      }
+    });
+
+    if (!customer) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Customer loyalty account not found.' } });
+    }
+
+    res.json({ customer });
+  } catch (err) {
+    console.error('Loyalty lookup error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to lookup loyalty account.' } });
+  }
+});
+
+// Loyalty Portal Page
+app.get('/loyalty', async (req, res) => {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CaféOS Customer Loyalty Portal</title>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-base: #1A1D24;
+      --surface-card: #252830;
+      --accent-primary: #D15741;
+      --accent-gold: #D4AF37;
+      --accent-silver: #C0C0C0;
+      --accent-bronze: #CD7F32;
+      --text-primary: #EDEFF3;
+      --text-secondary: #9CA3AF;
+      --border-color: rgba(255, 255, 255, 0.08);
+    }
+    body {
+      margin: 0;
+      font-family: 'Inter', sans-serif;
+      background-color: var(--bg-base);
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 20px;
+      box-sizing: border-box;
+    }
+    .container {
+      width: 100%;
+      max-width: 480px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .header {
+      text-align: center;
+    }
+    .header h1 {
+      font-family: 'Outfit', sans-serif;
+      font-size: 32px;
+      font-weight: 800;
+      color: var(--accent-primary);
+      margin: 0;
+      letter-spacing: -0.5px;
+    }
+    .header p {
+      color: var(--text-secondary);
+      margin: 8px 0 0 0;
+      font-size: 14px;
+    }
+    .card {
+      background-color: var(--surface-card);
+      border: 1px solid var(--border-color);
+      border-radius: 20px;
+      padding: 24px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .search-box {
+      display: flex;
+      gap: 12px;
+      margin-top: 8px;
+    }
+    input {
+      flex: 1;
+      height: 48px;
+      border-radius: 12px;
+      border: 1px solid var(--border-color);
+      background-color: #1F2229;
+      color: var(--text-primary);
+      padding: 0 16px;
+      font-size: 15px;
+      outline: none;
+      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.2);
+    }
+    button {
+      height: 48px;
+      padding: 0 24px;
+      border-radius: 12px;
+      border: none;
+      background-color: var(--accent-primary);
+      color: #FFFFFF;
+      font-weight: 700;
+      font-size: 15px;
+      cursor: pointer;
+      transition: opacity 0.2s ease;
+    }
+    button:hover {
+      opacity: 0.9;
+    }
+    .loyalty-info {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      margin-top: 12px;
+    }
+    .points-badge {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 16px;
+      background-color: #1F2229;
+      border-radius: 14px;
+      border: 1px solid var(--border-color);
+    }
+    .points-number {
+      font-family: 'Outfit', sans-serif;
+      font-size: 36px;
+      font-weight: 800;
+      color: var(--accent-primary);
+    }
+    .tier-badge {
+      padding: 4px 12px;
+      border-radius: 20px;
+      font-weight: 700;
+      text-transform: uppercase;
+      font-size: 11px;
+      letter-spacing: 0.5px;
+    }
+    .tier-bronze { background-color: rgba(205, 127, 50, 0.2); color: #CD7F32; }
+    .tier-silver { background-color: rgba(192, 192, 192, 0.2); color: #C0C0C0; }
+    .tier-gold { background-color: rgba(212, 175, 55, 0.2); color: #D4AF37; }
+    .history-title {
+      font-size: 14px;
+      color: var(--text-secondary);
+      font-weight: 600;
+      margin: 12px 0 8px 0;
+    }
+    .order-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    }
+    .order-row:last-child {
+      border: none;
+    }
+    .order-items {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+    .order-meta {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: 4px;
+    }
+    .order-price {
+      font-weight: 700;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>CaféOS Loyalty</h1>
+      <p>Enter name or number to check your rewards</p>
+    </div>
+    
+    <div class="card">
+      <div class="search-box">
+        <input type="text" id="queryInput" placeholder="Name or Hashed Number" value="Tx Customer">
+        <button onclick="lookupLoyalty()">Check</button>
+      </div>
+      <div id="errorArea" style="color: #EF4444; font-size: 13px; text-align: center; margin-top: 16px; display: none;"></div>
+    </div>
+    
+    <div id="resultCard" class="card" style="display: none;">
+      <div class="loyalty-info">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <h2 id="custName" style="margin: 0; font-family: 'Outfit', sans-serif; font-size: 22px;"></h2>
+          <span id="custTier" class="tier-badge"></span>
+        </div>
+        
+        <div class="points-badge">
+          <div>
+            <div style="font-size: 12px; color: var(--text-secondary); font-weight: 600; text-transform: uppercase;">Points Balance</div>
+            <div id="custPoints" class="points-number">0</div>
+          </div>
+          <svg style="width: 42px; height: 42px; fill: var(--accent-primary);" viewBox="0 0 24 24"><path d="M12,17.27L18.18,21L16.54,13.97L22,9.24L14.81,8.62L12,2L9.19,8.62L2,9.24L7.45,13.97L5.82,21L12,17.27Z"/></svg>
+        </div>
+        
+        <div>
+          <div class="history-title">Recent Purchase History</div>
+          <div id="orderList" style="background-color: #1F2229; border-radius: 14px; border: 1px solid var(--border-color); display: flex; flexDirection: column; overflow: hidden;">
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function lookupLoyalty() {
+      const query = document.getElementById('queryInput').value;
+      const errorArea = document.getElementById('errorArea');
+      const resultCard = document.getElementById('resultCard');
+      
+      errorArea.style.display = 'none';
+      resultCard.style.display = 'none';
+      
+      if (!query) return;
+      
+      try {
+        const res = await fetch('/api/loyalty/lookup?query=' + encodeURIComponent(query));
+        const data = await res.json();
+        
+        if (!res.ok) {
+          errorArea.innerText = data.error?.message || 'Loyalty account lookup failed.';
+          errorArea.style.display = 'block';
+          return;
+        }
+        
+        const customer = data.customer;
+        document.getElementById('custName').innerText = customer.name;
+        
+        const tier = customer.loyalty_account?.tier || 'bronze';
+        const tierBadge = document.getElementById('custTier');
+        tierBadge.innerText = tier;
+        tierBadge.className = 'tier-badge tier-' + tier;
+        
+        document.getElementById('custPoints').innerText = customer.loyalty_account?.points_balance || 0;
+        
+        const orderList = document.getElementById('orderList');
+        orderList.innerHTML = '';
+        
+        const orders = customer.orders || [];
+        if (orders.length === 0) {
+          orderList.innerHTML = '<div style="padding: 16px; text-align: center; font-size: 13px; color: var(--text-secondary);">No recent orders found.</div>';
+        } else {
+          orders.forEach(order => {
+            const itemsText = order.items.map(i => i.menu_item?.name || 'Item').join(', ');
+            const dateStr = new Date(order.created_at).toLocaleDateString() + ' ' + new Date(order.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+            
+            const row = document.createElement('div');
+            row.className = 'order-row';
+            row.innerHTML = \`
+              <div style="flex: 1; min-width: 0; padding-right: 12px;">
+                <div class="order-items" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">\${itemsText}</div>
+                <div class="order-meta">\${dateStr} • <span style="text-transform: uppercase; font-weight: 600;">\${order.status}</span></div>
+              </div>
+              <div class="order-price">\$\${(order.total_minor / 100).toFixed(2)}</div>
+            \`;
+            orderList.appendChild(row);
+          });
+        }
+        
+        resultCard.style.display = 'block';
+      } catch (err) {
+        console.error(err);
+        errorArea.innerText = 'Connection error.';
+        errorArea.style.display = 'block';
+      }
+    }
+    
+    // Auto lookup on load if search has value
+    window.onload = () => {
+      if (document.getElementById('queryInput').value) {
+        lookupLoyalty();
+      }
+    }
+  </script>
+</body>
+</html>`;
+  res.send(html);
+});
+
 // 1. Get Menu (Categories + Items + Modifiers)
 app.get('/api/menu', async (req, res) => {
   try {
