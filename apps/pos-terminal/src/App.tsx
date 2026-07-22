@@ -205,7 +205,25 @@ export default function App() {
   };
 
   const handleCloseTill = async () => {
-    const amountStr = prompt('Enter closing cash drawer count ($):', '250');
+    if (!tillSession) return;
+    
+    let expectedText = "";
+    let defaultVal = "250";
+    try {
+      const res = await fetch(`${API_BASE}/staff/till/expected/${tillSession.id}`, {
+        headers: { 'Authorization': `Bearer ${authToken}` },
+      });
+      const data = await res.json();
+      if (res.ok && data.expected_minor !== undefined) {
+        const amt = data.expected_minor / 100;
+        expectedText = `\n\n(System Expected Cash: $${amt.toFixed(2)})`;
+        defaultVal = amt.toString();
+      }
+    } catch (err) {
+      console.error("Error fetching expected cash:", err);
+    }
+
+    const amountStr = prompt(`Enter closing cash drawer count ($):${expectedText}`, defaultVal);
     if (!amountStr) return;
     const countMinor = parseFloat(amountStr) * 100;
 
