@@ -541,7 +541,11 @@ orderRouter.get('/', authenticate, async (req: AuthenticatedRequest, res: Respon
       orderBy: { created_at: 'desc' },
       include: {
         payments: true,
-        items: true,
+        items: {
+          include: {
+            menu_item: true,
+          },
+        },
       },
     });
 
