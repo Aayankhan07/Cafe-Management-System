@@ -470,6 +470,25 @@ export default function App() {
     }
   };
 
+  const calculateItemCost = (recipes: any[]) => {
+    if (!recipes || recipes.length === 0) return 0;
+    let costCents = 0;
+    for (const line of recipes) {
+      const name = line.ingredient?.name || '';
+      let unitCost = 1; // default 1 cent per unit
+      if (name.includes('Beans')) unitCost = 2;
+      if (name.includes('Milk')) unitCost = 0.2;
+      if (name.includes('Matcha')) unitCost = 10;
+      if (name.includes('Croissant')) unitCost = 100;
+      if (name.includes('Muffin')) unitCost = 80;
+      if (name.includes('Turkey')) unitCost = 50;
+      if (name.includes('Bread')) unitCost = 60;
+      
+      costCents += Math.round(line.qty * unitCost);
+    }
+    return costCents / 100;
+  };
+
   const fetchMenu = async () => {
     try {
       const res = await fetch(`${API_BASE}/menu?include_archived=true`);
@@ -1448,41 +1467,67 @@ export default function App() {
                       <th>Category</th>
                       <th>Item Name</th>
                       <th>Base Price ($)</th>
+                      <th>Ingredient Cost ($)</th>
+                      <th>Margin (%)</th>
                       <th>Station</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {categories.flatMap((cat) =>
-                      cat.items.map((item: any) => (
-                        <tr key={item.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)', opacity: item.is_active ? 1 : 0.6 }}>
-                          <td style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>{cat.name}</td>
-                          <td style={{ fontWeight: 600 }}>
-                            {item.name} {!item.is_active && <Badge type="warning" label="Archived" style={{ fontSize: '10px', marginLeft: '8px' }} />}
-                          </td>
-                          <td>${(item.base_price_minor / 100).toFixed(2)}</td>
-                          <td style={{ textTransform: 'capitalize' }}>{item.station}</td>
-                          <td>
-                            {item.is_active ? (
-                              <Button
-                                onClick={() => handleArchiveMenuItem(item.id)}
-                                variant="destructive"
-                                style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
-                              >
-                                Archive Item
-                              </Button>
-                            ) : (
-                              <Button
-                                onClick={() => handleRestoreMenuItem(item.id)}
-                                variant="accent"
-                                style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
-                              >
-                                Restore Item
-                              </Button>
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                      cat.items.map((item: any) => {
+                        const itemCost = calculateItemCost(item.recipes || []);
+                        const price = item.base_price_minor / 100;
+                        const marginPercent = price > 0 ? Math.round(((price - itemCost) / price) * 100) : 0;
+                        return (
+                          <tr key={item.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)', opacity: item.is_active ? 1 : 0.6 }}>
+                            <td style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>{cat.name}</td>
+                            <td style={{ fontWeight: 600 }}>
+                              {item.name} {!item.is_active && <Badge type="warning" label="Archived" style={{ fontSize: '10px', marginLeft: '8px' }} />}
+                              {item.recipes && item.recipes.length > 0 && (
+                                <div style={{ fontSize: '11px', color: 'var(--text-secondary)', fontWeight: 500, marginTop: '2px' }}>
+                                  Recipe: {item.recipes.map((r: any) => `${r.ingredient?.name || 'Ingredient'} (${r.qty}${r.ingredient?.unit || ''})`).join(', ')}
+                                </div>
+                              )}
+                            </td>
+                            <td>${price.toFixed(2)}</td>
+                            <td style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+                              {itemCost > 0 ? `$${itemCost.toFixed(2)}` : 'No Recipe'}
+                            </td>
+                            <td>
+                              {itemCost > 0 ? (
+                                <Badge
+                                  type={marginPercent >= 70 ? 'success' : marginPercent >= 50 ? 'warning' : 'error'}
+                                  label={`${marginPercent}%`}
+                                  style={{ fontSize: '12px', padding: '4px 10px', fontWeight: 'bold' }}
+                                />
+                              ) : (
+                                <span style={{ color: 'var(--text-secondary)', fontSize: '13px' }}>-</span>
+                              )}
+                            </td>
+                            <td style={{ textTransform: 'capitalize' }}>{item.station}</td>
+                            <td>
+                              {item.is_active ? (
+                                <Button
+                                  onClick={() => handleArchiveMenuItem(item.id)}
+                                  variant="destructive"
+                                  style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                >
+                                  Archive Item
+                                </Button>
+                              ) : (
+                                <Button
+                                  onClick={() => handleRestoreMenuItem(item.id)}
+                                  variant="accent"
+                                  style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                >
+                                  Restore Item
+                                </Button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
