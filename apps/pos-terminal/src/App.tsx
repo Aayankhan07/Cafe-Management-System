@@ -74,6 +74,8 @@ export default function App() {
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentsApplied, setPaymentsApplied] = useState<any[]>([]);
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [branchTaxRate, setBranchTaxRate] = useState<number>(0.08); // dynamic store tax rate
+  const [orderTotalMinor, setOrderTotalMinor] = useState<number>(0); // actual finalized backend total
 
   // Live Sync & Alerts
   const [alerts, setAlerts] = useState<string[]>([]);
@@ -160,6 +162,7 @@ export default function App() {
         setActiveTerminalId(termId);
 
         setCurrentStaff(data.staff);
+        setBranchTaxRate(data.staff.branch_tax_rate ?? 0.08);
         setAuthToken(data.token);
         setPin('');
         setAuthError('');
@@ -291,7 +294,7 @@ export default function App() {
 
   // Calculations
   const cartSubtotal = cart.reduce((sum, item) => sum + item.price_minor * item.quantity, 0);
-  const cartTax = Math.round(cartSubtotal * 0.08); // 8% sales tax
+  const cartTax = Math.round(cartSubtotal * branchTaxRate);
   const cartTotal = cartSubtotal + cartTax;
 
   // Checkout process
@@ -358,6 +361,7 @@ export default function App() {
 
       // Open checkout modal
       setPaymentsApplied([]);
+      setOrderTotalMinor(placeData.order.total_minor);
       setPaymentAmount((placeData.order.total_minor / 100).toString());
       setIsCheckoutOpen(true);
     } catch (err: any) {
@@ -389,7 +393,7 @@ export default function App() {
 
         // Recalculate remaining
         const totalPaid = [...paymentsApplied, data.payment].reduce((sum, p) => sum + p.amount_minor, 0);
-        const remainingCents = cartTotal - totalPaid;
+        const remainingCents = orderTotalMinor - totalPaid;
 
         if (remainingCents <= 0) {
           // Check order completion status
@@ -398,6 +402,7 @@ export default function App() {
           setCart([]);
           setSelectedTable(null);
           setActiveOrderId(null);
+          setOrderTotalMinor(0);
         } else {
           setPaymentAmount((remainingCents / 100).toString());
         }
@@ -410,7 +415,7 @@ export default function App() {
   };
 
   const totalPaymentsAppliedSum = paymentsApplied.reduce((sum, p) => sum + p.amount_minor, 0);
-  const remainingCheckoutBalance = cartTotal - totalPaymentsAppliedSum;
+  const remainingCheckoutBalance = orderTotalMinor - totalPaymentsAppliedSum;
 
   // Lock terminal
   const lockScreen = () => {
@@ -662,7 +667,7 @@ export default function App() {
               <span>${(cartSubtotal / 100).toFixed(2)}</span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)', fontSize: '14px', fontWeight: 500 }}>
-              <span>Tax (8%)</span>
+              <span>Tax ({(branchTaxRate * 100).toFixed(0)}%)</span>
               <span>${(cartTax / 100).toFixed(2)}</span>
             </div>
             <div style={{
@@ -755,7 +760,7 @@ export default function App() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', padding: '8px 0' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '18px', fontWeight: 700, borderBottom: '1px solid var(--shadow-dark)', paddingBottom: '8px' }}>
             <span>Order Total:</span>
-            <span>${(cartTotal / 100).toFixed(2)}</span>
+            <span>${(orderTotalMinor / 100).toFixed(2)}</span>
           </div>
 
           {paymentsApplied.length > 0 && (
