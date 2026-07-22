@@ -76,6 +76,8 @@ export default function App() {
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const [branchTaxRate, setBranchTaxRate] = useState<number>(0.08); // dynamic store tax rate
   const [orderTotalMinor, setOrderTotalMinor] = useState<number>(0); // actual finalized backend total
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [historyOrders, setHistoryOrders] = useState<any[]>([]);
 
   // Live Sync & Alerts
   const [alerts, setAlerts] = useState<string[]>([]);
@@ -90,6 +92,12 @@ export default function App() {
     }
   }, [currentStaff, authToken, activeTerminalId]);
 
+  useEffect(() => {
+    if (currentStaff && authToken && tillSession) {
+      fetchHistoryOrders();
+    }
+  }, [currentStaff, authToken, tillSession]);
+
   const fetchActiveTill = async (tokenStr: string) => {
     try {
       const res = await fetch(`${API_BASE}/staff/till/active/${activeTerminalId}`, {
@@ -102,6 +110,26 @@ export default function App() {
     } catch (err) {
       console.error('Error fetching active till session:', err);
     }
+  };
+
+  const fetchHistoryOrders = async () => {
+    if (!tillSession || !authToken) return;
+    try {
+      const res = await fetch(`${API_BASE}/staff/till/history/${tillSession.id}`, {
+        headers: { 'Authorization': `Bearer ${authToken}` },
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setHistoryOrders(data.orders || []);
+      }
+    } catch (err) {
+      console.error('Error fetching history:', err);
+    }
+  };
+
+  const handleOpenHistory = () => {
+    fetchHistoryOrders();
+    setIsHistoryOpen(true);
   };
 
   const fetchData = async () => {
@@ -421,6 +449,7 @@ export default function App() {
           setSelectedTable(null);
           setActiveOrderId(null);
           setOrderTotalMinor(0);
+          fetchHistoryOrders();
         } else {
           setPaymentAmount((remainingCents / 100).toString());
         }
@@ -511,6 +540,9 @@ export default function App() {
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           <span style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '15px' }}>{currentStaff.name} ({currentStaff.role}) @ {currentStaff.branch_name || 'Downtown'}</span>
+          {tillSession && (
+            <Button variant="neutral" onClick={handleOpenHistory} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>View History</Button>
+          )}
           {tillSession ? (
             <Button variant="destructive" onClick={handleCloseTill} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>Close Shift (${(tillSession.opening_float_minor / 100)})</Button>
           ) : (
@@ -850,6 +882,46 @@ export default function App() {
           >
             Dine-In
           </Button>
+        </div>
+      </Modal>
+
+      {/* 5. Shift History Modal */}
+      <Modal
+        isOpen={isHistoryOpen}
+        onClose={() => setIsHistoryOpen(false)}
+        title={`Shift Checkout History - ${currentStaff.name}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0', minWidth: '420px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 16px', backgroundColor: 'var(--bg-base)', borderRadius: '12px', fontWeight: 700, fontSize: '15px' }}>
+            <span>Total Sales This Shift:</span>
+            <span style={{ color: 'var(--accent-primary)', fontWeight: 800 }}>
+              ${(historyOrders.reduce((sum, o) => sum + o.total_minor, 0) / 100).toFixed(2)}
+            </span>
+          </div>
+
+          <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-secondary)' }}>Completed Checkouts ({historyOrders.length}):</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '300px', overflowY: 'auto' }}>
+            {historyOrders.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '20px', color: 'var(--text-secondary)', fontSize: '14px' }}>No checkout history found for this shift.</div>
+            ) : (
+              historyOrders.map((order) => (
+                <div key={order.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px', border: '1px solid var(--shadow-dark)', borderRadius: '12px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <span style={{ fontWeight: 700, fontSize: '14px' }}>Order #{order.id.slice(0, 8).toUpperCase()}</span>
+                    <span style={{ fontSize: '12px', color: 'var(--text-secondary)', textTransform: 'capitalize' }}>
+                      {order.order_type.replace('_', ' ')} • {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                    <span style={{ fontWeight: 800, color: 'var(--text-primary)' }}>${(order.total_minor / 100).toFixed(2)}</span>
+                    <span style={{ fontSize: '11px', color: 'var(--accent-primary)', fontWeight: 600, textTransform: 'uppercase' }}>
+                      {order.payments.map((p: any) => p.method).join(', ')}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </Modal>
     </div>
