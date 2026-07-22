@@ -353,7 +353,11 @@ app.get('/api/menu', async (req, res) => {
             modifiers: {
               include: { group: true },
             },
-            recipes: true,
+            recipes: {
+              include: {
+                ingredient: true,
+              },
+            },
           },
         },
       },
