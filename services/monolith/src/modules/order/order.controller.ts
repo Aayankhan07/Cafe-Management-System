@@ -657,3 +657,52 @@ orderRouter.post('/:id/coupons', authenticate, async (req: AuthenticatedRequest,
     });
   }
 });
+
+// 9. Coupon CRUD - List all coupons
+orderRouter.get('/coupons/list', authenticate, async (req, res) => {
+  try {
+    const coupons = await prisma.coupon.findMany({
+      orderBy: { code: 'asc' },
+    });
+    res.json({ coupons });
+  } catch (err) {
+    console.error('List coupons error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list coupons.' } });
+  }
+});
+
+// 10. Coupon CRUD - Create a coupon
+orderRouter.post('/coupons/create', authenticate, async (req, res) => {
+  const { code, rules, valid_from, valid_to, usage_limit } = req.body;
+  if (!code || !rules) {
+    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'code and rules are required.' } });
+  }
+  try {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: code.toUpperCase(),
+        rules: typeof rules === 'string' ? rules : JSON.stringify(rules),
+        valid_from: new Date(valid_from || Date.now()),
+        valid_to: new Date(valid_to || Date.now() + 30 * 24 * 60 * 60 * 1000),
+        usage_limit: parseInt(usage_limit) || 100,
+      },
+    });
+    res.json({ coupon });
+  } catch (err: any) {
+    console.error('Create coupon error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create coupon.' } });
+  }
+});
+
+// 11. Coupon CRUD - Delete/Expire a coupon
+orderRouter.post('/coupons/delete/:id', authenticate, async (req, res) => {
+  try {
+    await prisma.coupon.delete({
+      where: { id: req.params.id },
+    });
+    res.json({ message: 'Coupon deleted successfully.' });
+  } catch (err) {
+    console.error('Delete coupon error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to delete coupon.' } });
+  }
+});
