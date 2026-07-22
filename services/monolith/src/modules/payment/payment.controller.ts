@@ -69,53 +69,6 @@ paymentRouter.post('/:orderId/payments', authenticate, async (req: Authenticated
 
     console.log(`[Payment] Processing payment for Order ${orderId}: ${amount_minor} via ${method}`);
 
-    // Loyalty Points Deductions & Balance Validation
-    if (method === 'loyalty') {
-      if (!order.customer_id) {
-        return res.status(422).json({
-          error: { code: 'CUSTOMER_REQUIRED', message: 'Loyalty payment requires a customer linked to the order.' },
-        });
-      }
-
-      const loyaltyAcct = await prisma.loyaltyAccount.findUnique({
-        where: { customer_id: order.customer_id },
-      });
-
-      if (!loyaltyAcct) {
-        return res.status(422).json({
-          error: { code: 'LOYALTY_ACCOUNT_NOT_FOUND', message: 'Loyalty account not found for this customer.' },
-        });
-      }
-
-      const pointsNeeded = amount_minor; // 1 point = 1 cent
-      if (loyaltyAcct.points_balance < pointsNeeded) {
-        return res.status(422).json({
-          error: {
-            code: 'INSUFFICIENT_LOYALTY_POINTS',
-            message: `Insufficient loyalty points balance. Needed: ${pointsNeeded}, Available: ${loyaltyAcct.points_balance}`,
-          },
-        });
-      }
-
-      // Deduct points from loyalty account
-      await prisma.loyaltyAccount.update({
-        where: { id: loyaltyAcct.id },
-        data: { points_balance: { decrement: pointsNeeded } },
-      });
-
-      // Write loyalty ledger
-      await prisma.loyaltyLedger.create({
-        data: {
-          loyalty_account_id: loyaltyAcct.id,
-          delta_points: -pointsNeeded,
-          reason: 'redemption',
-          reference_id: orderId,
-        },
-      });
-
-      console.log(`[Loyalty] Redeemed ${pointsNeeded} points for Order ${orderId}`);
-    }
-
     // Mock Gateway Integration (Card, Wallet etc.)
     let paymentStatus = 'captured';
     let gwRef = gateway_ref || `gw_mock_${Date.now()}`;
@@ -136,17 +89,68 @@ paymentRouter.post('/:orderId/payments', authenticate, async (req: Authenticated
       }
     }
 
-    // Save Payment Record
-    const payment = await prisma.payment.create({
-      data: {
-        order_id: orderId,
-        method,
-        amount_minor,
-        status: paymentStatus,
-        gateway_ref: gwRef,
-        idempotency_key: idempotencyKey || null,
-      },
-    });
+    let payment;
+    try {
+      payment = await prisma.$transaction(async (tx) => {
+        // Loyalty Points Deductions & Balance Validation
+        if (method === 'loyalty') {
+          if (!order.customer_id) {
+            throw { code: 'CUSTOMER_REQUIRED', message: 'Loyalty payment requires a customer linked to the order.' };
+          }
+
+          const loyaltyAcct = await tx.loyaltyAccount.findUnique({
+            where: { customer_id: order.customer_id },
+          });
+
+          if (!loyaltyAcct) {
+            throw { code: 'LOYALTY_ACCOUNT_NOT_FOUND', message: 'Loyalty account not found for this customer.' };
+          }
+
+          const pointsNeeded = amount_minor; // 1 point = 1 cent
+          if (loyaltyAcct.points_balance < pointsNeeded) {
+            throw {
+              code: 'INSUFFICIENT_LOYALTY_POINTS',
+              message: `Insufficient loyalty points balance. Needed: ${pointsNeeded}, Available: ${loyaltyAcct.points_balance}`,
+            };
+          }
+
+          // Deduct points from loyalty account
+          await tx.loyaltyAccount.update({
+            where: { id: loyaltyAcct.id },
+            data: { points_balance: { decrement: pointsNeeded } },
+          });
+
+          // Write loyalty ledger
+          await tx.loyaltyLedger.create({
+            data: {
+              loyalty_account_id: loyaltyAcct.id,
+              delta_points: -pointsNeeded,
+              reason: 'redemption',
+              reference_id: orderId,
+            },
+          });
+
+          console.log(`[Loyalty] Redeemed ${pointsNeeded} points for Order ${orderId}`);
+        }
+
+        // Save Payment Record
+        return await tx.payment.create({
+          data: {
+            order_id: orderId,
+            method,
+            amount_minor,
+            status: paymentStatus,
+            gateway_ref: gwRef,
+            idempotency_key: idempotencyKey || null,
+          },
+        });
+      });
+    } catch (txnError: any) {
+      if (txnError.code && txnError.message) {
+        return res.status(422).json({ error: txnError });
+      }
+      throw txnError;
+    }
 
     if (paymentStatus === 'captured') {
       eventBus.publish('payment.captured', { paymentId: payment.id, orderId, amount: amount_minor });
@@ -295,25 +299,11 @@ paymentRouter.post('/:orderId/refund', authenticate, requireManagerApproval, asy
       });
     }
 
-    // Set order status to COMPLETED (it stays COMPLETED, or moves to REFUNDED)
-    // Wait, the specification states COMPLETED -> REFUNDED state transition:
-    // "COMPLETED ──> REFUNDED (partial or full, requires approval)"
-    // Let's check if we should update order status to REFUNDED
+    // Set order status to REFUNDED
     await prisma.order.update({
       where: { id: orderId },
-      data: { status: 'COMPLETED' }, // Keeping it as COMPLETED with refunded payments is standard, but state machine has REFUNDED
+      data: { status: 'REFUNDED' },
     });
-
-    // If all captured payments have corresponding refunds, update order status to COMPLETED/REFUNDED
-    const activePaymentsSum = (await prisma.payment.findMany({ where: { order_id: orderId } }))
-      .reduce((sum, p) => sum + p.amount_minor, 0);
-
-    if (activePaymentsSum <= 0) {
-      await prisma.order.update({
-        where: { id: orderId },
-        data: { status: 'COMPLETED' }, // or REFUNDED, let's update order to COMPLETED (refunded total balance)
-      });
-    }
 
     eventBus.publish('payment.refunded', { orderId, refundsCount: refundRecords.length });
 
