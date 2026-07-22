@@ -100,3 +100,7 @@ This document tracks all new design decisions, architectural changes, role permi
   - Programmed a dual-tone synthetic chime using the HTML5 Web Audio API (`AudioContext`) that alerts kitchen staff whenever a new order is completed or prepared at the registers.
 * **KDS Live Pulse Warnings (Track D):**
   - Styled visual alerts for pending kitchen tickets. Late tickets (5+ minutes) get warning amber borders with smooth hover pulses, and overdue tickets (10+ minutes) get red borders with rapid pulsating drop-shadow glows to focus kitchen throughput.
+* **Interactive Recipe Cost & Margin Analyzer:**
+  - Integrated nested ingredient lookups inside the monolith menu routing logic.
+  - Upgraded the Owner's Admin Dashboard Menu Options layout table to dynamically compute raw ingredients cost of goods sold (COGS) based on recipe formulas.
+  - Added warning badge margins (success for >=70%, warning for 50-69%, error for <50%) allowing managers to identify underpriced coffee or food menu campaigns.
