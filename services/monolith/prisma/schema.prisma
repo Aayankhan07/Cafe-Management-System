@@ -1,6 +1,6 @@
 datasource db {
   provider = "sqlite"
-  url      = "file:./dev.db"
+  url      = env("DATABASE_URL")
 }
 
 generator client {
@@ -58,6 +58,7 @@ model Terminal {
   name         String
   type         String         // "pos" | "kds" | "kiosk"
   last_seen_at DateTime       @default(now())
+  device_key_lookup String?   @unique // HMAC of the device key used by KDS/kiosk devices
   shifts       Shift[]
   till_sessions TillSession[]
   orders       Order[]
@@ -70,6 +71,7 @@ model Staff {
   name              String
   role              String       // "cashier" | "barista" | "kitchen" | "supervisor" | "manager" | "admin" | "auditor"
   pin_hash          String
+  pin_lookup        String?      @unique // keyed HMAC of the PIN for O(1) lookup; bcrypt hash still verifies
   email             String?      @unique
   password_hash     String?
   employment_status String       // "active" | "inactive" | "suspended"
@@ -186,6 +188,7 @@ model Ingredient {
   unit            String               // "g" | "ml" | "pcs" etc.
   reorder_point   Float
   reorder_qty     Float
+  unit_cost_minor Float                @default(0) // standard cost per unit (minor units), used when no PO cost exists
   recipes         Recipe[]
   stock_movements StockMovement[]
   po_lines        PurchaseOrderLine[]
@@ -202,6 +205,15 @@ model StockMovement {
   reference_id  String?    // e.g. order_item_id or purchase_order_id
   created_by    String     // staff_id
   created_at    DateTime   @default(now())
+
+  @@index([ingredient_id])
+  @@index([branch_id, created_at])
+}
+
+// Marker row guaranteeing a sale deduction runs at most once per order item.
+model OrderItemStockDeduction {
+  order_item_id String   @id
+  created_at    DateTime @default(now())
 }
 
 model Supplier {
@@ -219,7 +231,7 @@ model PurchaseOrder {
   branch      Branch              @relation(fields: [branch_id], references: [id])
   supplier_id String
   supplier    Supplier            @relation(fields: [supplier_id], references: [id])
-  status      String              // "draft" | "ordered" | "received" | "cancelled"
+  status      String              // "draft" | "ordered" | "partially_received" | "received" | "cancelled"
   expected_at DateTime?
   lines       PurchaseOrderLine[]
 }
@@ -282,6 +294,9 @@ model Order {
   items              OrderItem[]
   payments           Payment[]
   discounts          Discount[]
+
+  @@index([branch_id, created_at])
+  @@index([terminal_id, created_at])
 }
 
 model OrderItem {
@@ -297,6 +312,8 @@ model OrderItem {
   station                  String    // "kitchen" | "bar" | "espresso" etc.
   item_status              String    // "new" | "acknowledged" | "in_progress" | "ready" | "served" | "voided"
   discounts                Discount[]
+
+  @@index([order_id])
 }
 
 model Discount {
@@ -316,12 +333,16 @@ model Payment {
   order_id            String
   order               Order    @relation(fields: [order_id], references: [id])
   method              String   // "cash" | "card" | "wallet" | "loyalty" | "gift_card" | "store_credit"
-  amount_minor        Int
+  amount_minor        Int      // amount applied to the order (cash change excluded)
+  tendered_minor      Int?     // cash handed over by the customer
+  change_minor        Int?     // cash given back
   status              String   // "pending" | "captured" | "failed" | "refunded"
   gateway_ref         String?
   idempotency_key     String?  @unique
   original_payment_id String?  // self-reference if reversing
   created_at          DateTime @default(now())
+
+  @@index([order_id])
 }
 
 model Customer {
@@ -329,7 +350,8 @@ model Customer {
   company_id     String
   company        Company         @relation(fields: [company_id], references: [id])
   name           String
-  contact_hashed String          // lookup hash for GDPR/privacy compliance
+  contact_hashed String          // keyed HMAC of the normalized phone/email (never the raw value)
+  anonymized_at  DateTime?
   allergens_notes String?
   orders         Order[]
   reservations   Reservation[]

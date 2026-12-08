@@ -50,3 +50,7 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
+
+# Local secrets
+.dev-secrets.json
+services/monolith/prisma/test.db*

@@ -1,8 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Button, Card, Badge } from '@cafeos/design-system';
 
-const API_BASE = 'http://localhost:4000/api';
-const WS_BASE = 'ws://localhost:4000';
+const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:4000/api';
+const WS_BASE = import.meta.env.VITE_WS_BASE ?? 'ws://localhost:4000';
+// Each KDS screen authenticates as a device (no staff PIN). Set VITE_KDS_DEVICE_KEY per screen.
+const DEVICE_KEY: string = import.meta.env.VITE_KDS_DEVICE_KEY ?? '';
+const deviceHeaders = { 'x-device-key': DEVICE_KEY };
 
 interface OrderItem {
   id: string;
@@ -28,64 +31,218 @@ interface Order {
   items: OrderItem[];
 }
 
+// Ticket ageing info for one ticket at time `now`.
+function elapsedReport(createdAt: string, now: number) {
+  const elapsedSeconds = Math.max(0, Math.floor((now - new Date(createdAt).getTime()) / 1000));
+  const minutes = Math.floor(elapsedSeconds / 60);
+  const seconds = elapsedSeconds % 60;
+  const timeText = `${minutes}m ${seconds}s`;
+
+  let badgeType: 'success' | 'warning' | 'error' = 'success';
+  let statusText = 'Normal';
+
+  if (elapsedSeconds >= 600) {
+    badgeType = 'error';
+    statusText = 'OVERDUE';
+  } else if (elapsedSeconds >= 300) {
+    badgeType = 'warning';
+    statusText = 'LATE';
+  }
+
+  return { timeText, badgeType, statusText, overdue: elapsedSeconds >= 600, late: elapsedSeconds >= 300 && elapsedSeconds < 600 };
+}
+
+// Ticks once per second inside each ticket only, so the whole screen no longer re-renders every second.
+function useNow(intervalMs = 1000) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
+
+interface TicketCardProps {
+  order: Order;
+  onItemClick: (orderId: string, itemId: string, currentStatus: string) => void;
+  onBump: (order: Order) => void;
+}
+
+const TicketCard = React.memo(function TicketCard({ order, onItemClick, onBump }: TicketCardProps) {
+  const now = useNow();
+  const timeReport = elapsedReport(order.created_at, now);
+
+  return (
+    <Card
+      className={timeReport.overdue ? 'animate-pulse-ring' : timeReport.late ? 'animate-pulse' : ''}
+      style={{
+        width: '320px',
+        flexShrink: 0,
+        backgroundColor: '#262A33',
+        border: timeReport.overdue
+          ? '2px solid var(--status-error)'
+          : timeReport.late
+          ? '2px solid var(--status-warning)'
+          : '1px solid rgba(255, 255, 255, 0.08)',
+        display: 'flex',
+        flexDirection: 'column',
+        maxHeight: '100%',
+        padding: '20px',
+        gap: '14px',
+        boxShadow: timeReport.overdue
+          ? '0 0 15px rgba(239, 68, 68, 0.4)'
+          : timeReport.late
+          ? '0 0 10px rgba(245, 158, 11, 0.3)'
+          : 'var(--elevation-raised-sm)',
+        borderRadius: '20px',
+        transition: 'all 0.3s ease'
+      }}
+    >
+      {/* Ticket Title */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'var(--font-display)', color: '#EDEFF3' }}>
+          {order.order_type === 'dine_in' ? `Dine-In` : 'Takeout'}
+        </span>
+        <Badge type={timeReport.badgeType} label={`${timeReport.statusText} (${timeReport.timeText})`} />
+      </div>
+
+      <div style={{ fontSize: '12px', color: '#9CA3AF', fontWeight: 500 }}>
+        Placed: {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+      </div>
+
+      {/* Ticket items list */}
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '10px', overflowY: 'auto', paddingRight: '4px' }}>
+        {order.items.map((item) => {
+          let modifiersList: any[] = [];
+          try {
+            modifiersList = JSON.parse(item.modifiers_snapshot);
+          } catch {}
+
+          const borderLeftColor = item.item_status === 'served'
+            ? 'var(--accent-secondary)'
+            : item.item_status === 'ready'
+            ? 'var(--accent-info)'
+            : 'var(--accent-primary)';
+
+          return (
+            <div
+              key={item.id}
+              onClick={() => onItemClick(order.id, item.id, item.item_status)}
+              style={{
+                padding: '12px',
+                backgroundColor: '#2F3440',
+                borderRadius: '12px',
+                cursor: 'pointer',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                borderLeft: `4px solid ${borderLeftColor}`,
+                boxShadow: 'inset 2px 2px 5px rgba(0, 0, 0, 0.2)',
+                transition: 'all 0.15s ease'
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+                <div style={{ color: '#EDEFF3', fontSize: '15px' }}>{item.quantity}x {item.menu_item?.name || 'Unknown'}</div>
+                <Badge
+                  type={
+                    item.item_status === 'served'
+                      ? 'success'
+                      : item.item_status === 'ready'
+                      ? 'info'
+                      : 'warning'
+                  }
+                  label={item.item_status}
+                  style={{ fontSize: '10px', padding: '2px 6px', textTransform: 'uppercase' }}
+                />
+              </div>
+
+              {modifiersList.length > 0 && (
+                <div style={{ fontSize: '12px', color: '#9CA3AF', paddingLeft: '2px' }}>
+                  ↳ {modifiersList.map(m => m.name).join(', ')}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Bump Ticket Footer Button */}
+      <Button
+        variant="accent"
+        onClick={() => onBump(order)}
+        style={{
+          height: '56px',
+          borderRadius: '14px',
+          fontSize: '16px',
+          fontWeight: 800,
+          fontFamily: 'var(--font-display)',
+          background: 'linear-gradient(135deg, #589A74, #3E6E52)',
+          color: '#FFFFFF',
+          border: 'none',
+          marginTop: '8px'
+        }}
+      >
+        Bump Ticket
+      </Button>
+    </Card>
+  );
+});
+
 export default function App() {
   const [activeStation, setActiveStation] = useState<string>('all'); // 'all' | 'kitchen' | 'espresso'
   const [orders, setOrders] = useState<Order[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
-  const [time, setTime] = useState(Date.now());
   const [branches, setBranches] = useState<any[]>([]);
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
 
-  // Periodically force re-render to update elapsed timers
-  useEffect(() => {
-    const timer = setInterval(() => setTime(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  // Live handlers read the current branch from a ref (avoids the stale-closure bug that
+  // made the screen jump back to the first branch on every live event).
+  const selectedBranchRef = useRef('');
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Fetch initial orders and branches
-  useEffect(() => {
-    fetchBranches();
-    connectWebSocket();
-  }, []);
-
-  useEffect(() => {
-    if (selectedBranchId) {
-      fetchActiveOrders();
-    }
-  }, [selectedBranchId]);
-
-  const fetchBranches = async () => {
+  const fetchActiveOrders = useCallback(async () => {
+    const branchId = selectedBranchRef.current;
+    if (!branchId) return;
     try {
-      const res = await fetch(`${API_BASE}/branches`, {
-        headers: { 'x-staff-pin': '1234' },
+      const res = await fetch(`${API_BASE}/orders?status=active&limit=100&branchId=${encodeURIComponent(branchId)}`, {
+        headers: deviceHeaders,
       });
       const data = await res.json();
-      if (res.ok && data.branches?.length > 0) {
-        setBranches(data.branches);
-        setSelectedBranchId(data.branches[0].id);
-      }
-    } catch (err) {
-      console.error('Error fetching branches:', err);
-    }
-  };
-
-  const fetchActiveOrders = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/orders?limit=30&branchId=${selectedBranchId}`, {
-        headers: { 'x-staff-pin': '1234' }
-      });
-      const data = await res.json();
-      if (res.ok) {
-        // Filter orders that are not in terminal states (COMPLETED, VOIDED, ABANDONED)
-        const active = (data.orders || []).filter((o: Order) =>
-          ['PLACED', 'IN_PREPARATION', 'READY', 'SERVED'].includes(o.status)
-        );
-        setOrders(active);
+      // Ignore late responses for a branch the operator already switched away from.
+      if (res.ok && branchId === selectedBranchRef.current) {
+        setOrders(data.orders || []);
       }
     } catch (err) {
       console.error('Error fetching KDS orders:', err);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    selectedBranchRef.current = selectedBranchId;
+    setOrders([]);
+    fetchActiveOrders();
+  }, [selectedBranchId, fetchActiveOrders]);
+
+  // Fetch branches once
+  useEffect(() => {
+    if (!DEVICE_KEY) {
+      console.error('VITE_KDS_DEVICE_KEY is not set: this KDS screen cannot authenticate.');
+      return;
+    }
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/branches`, { headers: deviceHeaders });
+        const data = await res.json();
+        if (res.ok && data.branches?.length > 0) {
+          setBranches(data.branches);
+          setSelectedBranchId(data.branches[0].id);
+        }
+      } catch (err) {
+        console.error('Error fetching branches:', err);
+      }
+    })();
+  }, []);
 
   const playChime = () => {
     try {
@@ -105,47 +262,67 @@ export default function App() {
       const now = audioCtx.currentTime;
       playTone(659.25, now, 0.4);
       playTone(987.77, now + 0.12, 0.5);
+      setTimeout(() => audioCtx.close(), 1000);
     } catch (err) {
       console.error('Audio chime failed:', err);
     }
   };
 
-  const connectWebSocket = () => {
-    const ws = new WebSocket(WS_BASE);
+  // One socket for the lifetime of the screen; reconnects after drops, cleaned up on unmount.
+  useEffect(() => {
+    if (!DEVICE_KEY) return;
+    let disposed = false;
 
-    ws.onopen = () => {
-      setWsConnected(true);
-      console.log('[KDS WS] Connected to backend');
+    const connect = () => {
+      if (disposed) return;
+      const ws = new WebSocket(`${WS_BASE}/?device_key=${encodeURIComponent(DEVICE_KEY)}`);
+      wsRef.current = ws;
+
+      ws.onopen = () => setWsConnected(true);
+
+      ws.onmessage = (event) => {
+        let payload: any;
+        try {
+          payload = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        const eventBranch = payload.data?.branchId ?? payload.data?.order?.branch_id;
+        if (eventBranch && eventBranch !== selectedBranchRef.current) return; // another location
+
+        // Play pleasant synthesized chime when a new order is received at this location
+        if (payload.type === 'order.placed') {
+          playChime();
+        }
+
+        if (
+          payload.type === 'order.placed' ||
+          payload.type === 'order.item.status_changed' ||
+          payload.type === 'order.completed' ||
+          payload.type === 'order.voided' ||
+          payload.type === 'order.refunded'
+        ) {
+          fetchActiveOrders();
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!disposed) reconnectTimer.current = setTimeout(connect, 5000);
+      };
     };
 
-    ws.onmessage = (event) => {
-      const payload = JSON.parse(event.data);
-      console.log('[KDS WS] Message received:', payload);
-
-      // Play pleasant synthesized chime when a new order is received
-      if (payload.type === 'order.placed') {
-        playChime();
-      }
-
-      // Refresh active orders when a new order is placed, updated, or paid
-      if (
-        payload.type === 'order.placed' ||
-        payload.type === 'order.item.status_changed' ||
-        payload.type === 'order.completed' ||
-        payload.type === 'order.voided'
-      ) {
-        fetchActiveOrders();
-      }
+    connect();
+    return () => {
+      disposed = true;
+      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+      wsRef.current?.close();
+      wsRef.current = null;
     };
-
-    ws.onclose = () => {
-      setWsConnected(false);
-      setTimeout(connectWebSocket, 5000); // Reconnect
-    };
-  };
+  }, [fetchActiveOrders]);
 
   // Update item status on the backend
-  const handleItemStatusClick = async (orderId: string, itemId: string, currentStatus: string) => {
+  const handleItemStatusClick = useCallback(async (orderId: string, itemId: string, currentStatus: string) => {
     let nextStatus = 'acknowledged';
     if (currentStatus === 'new') nextStatus = 'acknowledged';
     else if (currentStatus === 'acknowledged') nextStatus = 'in_progress';
@@ -156,10 +333,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE}/orders/${orderId}/items/${itemId}/status`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-staff-pin': '1234' // Default PIN bypass
-        },
+        headers: { 'Content-Type': 'application/json', ...deviceHeaders },
         body: JSON.stringify({ status: nextStatus }),
       });
 
@@ -172,39 +346,37 @@ export default function App() {
     } catch (err) {
       console.error(err);
     }
-  };
+  }, [fetchActiveOrders]);
+
+  // Filter items matching active KDS station
+  const getItemsForStation = useCallback((items: OrderItem[]) => {
+    if (activeStation === 'all') return items;
+    return items.filter(i => i.station === activeStation);
+  }, [activeStation]);
 
   // Bump entire ticket (transitions all non-served items to 'ready' or 'served')
-  const handleBumpTicket = async (order: Order) => {
+  const handleBumpTicket = useCallback(async (order: Order) => {
     try {
-      const filteredItems = getItemsForStation(order.items);
-      const unservedItems = filteredItems.filter(item => item.item_status !== 'served' && item.item_status !== 'voided');
+      const unservedItems = order.items.filter(item => item.item_status !== 'served' && item.item_status !== 'voided');
 
       for (const item of unservedItems) {
-        // Move directly to 'ready' or 'served'
-        let targetStatus = item.item_status === 'ready' ? 'served' : 'ready';
-        
-        // If takeaway/delivery and moving to ready, it can bump off KDS
-        await fetch(`${API_BASE}/orders/${order.id}/items/${item.id}/status`, {
+        const targetStatus = item.item_status === 'ready' ? 'served' : 'ready';
+        const res = await fetch(`${API_BASE}/orders/${order.id}/items/${item.id}/status`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-staff-pin': '1234'
-          },
+          headers: { 'Content-Type': 'application/json', ...deviceHeaders },
           body: JSON.stringify({ status: targetStatus }),
         });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          alert(errData.error?.message || 'Failed to bump ticket.');
+          break;
+        }
       }
       fetchActiveOrders();
     } catch (err) {
       console.error(err);
     }
-  };
-
-  // Filter items matching active KDS station
-  const getItemsForStation = (items: OrderItem[]) => {
-    if (activeStation === 'all') return items;
-    return items.filter(i => i.station === activeStation);
-  };
+  }, [fetchActiveOrders]);
 
   // Filter orders containing items for the current station
   const getFilteredOrders = () => {
@@ -215,27 +387,6 @@ export default function App() {
       }))
       .filter(order => order.items.length > 0)
       .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()); // Oldest first
-  };
-
-  // Helper to render ticket elapsed times and alerts
-  const renderElapsedTime = (createdAt: string) => {
-    const elapsedSeconds = Math.floor((Date.now() - new Date(createdAt).getTime()) / 1000);
-    const minutes = Math.floor(elapsedSeconds / 60);
-    const seconds = elapsedSeconds % 60;
-    const timeText = `${minutes}m ${seconds}s`;
-
-    let badgeType: 'success' | 'warning' | 'error' = 'success';
-    let statusText = 'Normal';
-
-    if (elapsedSeconds >= 600) {
-      badgeType = 'error';
-      statusText = 'OVERDUE';
-    } else if (elapsedSeconds >= 300) {
-      badgeType = 'warning';
-      statusText = 'LATE';
-    }
-
-    return { timeText, badgeType, statusText, overdue: elapsedSeconds >= 600, late: elapsedSeconds >= 300 && elapsedSeconds < 600 };
   };
 
   const filteredOrders = getFilteredOrders();
@@ -311,125 +462,9 @@ export default function App() {
             No active tickets routing to this station.
           </div>
         ) : (
-          filteredOrders.map((order) => {
-            const timeReport = renderElapsedTime(order.created_at);
-
-            return (
-              <Card
-                key={order.id}
-                className={timeReport.overdue ? 'animate-pulse-ring' : timeReport.late ? 'animate-pulse' : ''}
-                style={{
-                  width: '320px',
-                  flexShrink: 0,
-                  backgroundColor: '#262A33',
-                  border: timeReport.overdue
-                    ? '2px solid var(--status-error)'
-                    : timeReport.late
-                    ? '2px solid var(--status-warning)'
-                    : '1px solid rgba(255, 255, 255, 0.08)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  maxHeight: '100%',
-                  padding: '20px',
-                  gap: '14px',
-                  boxShadow: timeReport.overdue
-                    ? '0 0 15px rgba(239, 68, 68, 0.4)'
-                    : timeReport.late
-                    ? '0 0 10px rgba(245, 158, 11, 0.3)'
-                    : 'var(--elevation-raised-sm)',
-                  borderRadius: '20px',
-                  transition: 'all 0.3s ease'
-                }}
-              >
-                {/* Ticket Title */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'var(--font-display)', color: '#EDEFF3' }}>
-                    {order.order_type === 'dine_in' ? `Dine-In` : 'Takeout'}
-                  </span>
-                  <Badge type={timeReport.badgeType} label={`${timeReport.statusText} (${timeReport.timeText})`} />
-                </div>
-
-                <div style={{ fontSize: '12px', color: '#9CA3AF', fontWeight: 500 }}>
-                  Placed: {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                </div>
-
-                {/* Ticket items list */}
-                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '10px', overflowY: 'auto', paddingRight: '4px' }}>
-                  {order.items.map((item) => {
-                    let modifiersList: any[] = [];
-                    try {
-                      modifiersList = JSON.parse(item.modifiers_snapshot);
-                    } catch {}
-
-                    const borderLeftColor = item.item_status === 'served'
-                      ? 'var(--accent-secondary)'
-                      : item.item_status === 'ready'
-                      ? 'var(--accent-info)'
-                      : 'var(--accent-primary)';
-
-                    return (
-                      <div
-                        key={item.id}
-                        onClick={() => handleItemStatusClick(order.id, item.id, item.item_status)}
-                        style={{
-                          padding: '12px',
-                          backgroundColor: '#2F3440',
-                          borderRadius: '12px',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '6px',
-                          borderLeft: `4px solid ${borderLeftColor}`,
-                          boxShadow: 'inset 2px 2px 5px rgba(0, 0, 0, 0.2)',
-                          transition: 'all 0.15s ease'
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                          <div style={{ color: '#EDEFF3', fontSize: '15px' }}>{item.quantity}x {item.menu_item?.name || 'Unknown'}</div>
-                          <Badge
-                            type={
-                              item.item_status === 'served'
-                                ? 'success'
-                                : item.item_status === 'ready'
-                                ? 'info'
-                                : 'warning'
-                            }
-                            label={item.item_status}
-                            style={{ fontSize: '10px', padding: '2px 6px', textTransform: 'uppercase' }}
-                          />
-                        </div>
-
-                        {modifiersList.length > 0 && (
-                          <div style={{ fontSize: '12px', color: '#9CA3AF', paddingLeft: '2px' }}>
-                            ↳ {modifiersList.map(m => m.name).join(', ')}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Bump Ticket Footer Button */}
-                <Button
-                  variant="accent"
-                  onClick={() => handleBumpTicket(order)}
-                  style={{
-                    height: '56px',
-                    borderRadius: '14px',
-                    fontSize: '16px',
-                    fontWeight: 800,
-                    fontFamily: 'var(--font-display)',
-                    background: 'linear-gradient(135deg, #589A74, #3E6E52)',
-                    color: '#FFFFFF',
-                    border: 'none',
-                    marginTop: '8px'
-                  }}
-                >
-                  Bump Ticket
-                </Button>
-              </Card>
-            );
-          })
+          filteredOrders.map((order) => (
+            <TicketCard key={order.id} order={order} onItemClick={handleItemStatusClick} onBump={handleBumpTicket} />
+          ))
         )}
       </div>
     </div>

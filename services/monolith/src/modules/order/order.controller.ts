@@ -1,25 +1,51 @@
 import { Router, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../shared/db';
-import { authenticate, requireManagerApproval, AuthenticatedRequest } from '../../shared/auth';
+import {
+  authenticate,
+  requireManagerApproval,
+  requirePermission,
+  requireAnyPermission,
+  requireStaff,
+  assertBranchAccess,
+  resolveBranchId,
+  AuthenticatedRequest,
+} from '../../shared/auth';
 import { writeAuditLog } from '../../shared/audit-logger';
 import { eventBus } from '../../shared/event-bus';
+import {
+  sendError,
+  bad,
+  conflict,
+  notFound,
+  unprocessable,
+  requireString,
+  requireInt,
+  requireEnum,
+  clampLimit,
+  optionalString,
+} from '../../shared/http';
+import { deductStockForOrderItem, reverseStockForOrderItem, publishAlerts, StockAlert } from '../inventory/stock.service';
 
 export const orderRouter = Router();
 
-// Helper to calculate order totals
-export async function calculateOrderTotals(orderId: string, branchId: string) {
-  const items = await prisma.orderItem.findMany({
+type Db = Prisma.TransactionClient | typeof prisma;
+
+export const ORDER_TYPES = ['dine_in', 'takeaway', 'delivery', 'kiosk', 'online'] as const;
+const TERMINAL_ORDER_STATES = ['COMPLETED', 'VOIDED', 'ABANDONED', 'REFUNDED'];
+const ACTIVE_ORDER_STATES = ['PLACED', 'IN_PREPARATION', 'READY', 'SERVED'];
+const COUPON_PREFIX = 'Coupon: ';
+
+// Helper to calculate order totals (prices always come from the server-side snapshot)
+export async function calculateOrderTotals(orderId: string, branchId: string, db: Db = prisma) {
+  const items = await db.orderItem.findMany({
     where: { order_id: orderId },
-    include: { menu_item: true },
   });
 
-  const discounts = await prisma.discount.findMany({
+  const discounts = await db.discount.findMany({
     where: {
-      OR: [
-        { order_id: orderId },
-        { order_item_id: { in: items.map(i => i.id) } }
-      ]
-    }
+      OR: [{ order_id: orderId }, { order_item_id: { in: items.map((i) => i.id) } }],
+    },
   });
 
   let subtotal = 0;
@@ -29,182 +55,212 @@ export async function calculateOrderTotals(orderId: string, branchId: string) {
   for (const item of items) {
     if (item.item_status === 'voided') continue;
 
-    let itemPrice = item.unit_price_minor;
-    
-    // Parse modifiers and add price deltas
-    let mods = [];
+    let mods: any[] = [];
     try {
-      mods = JSON.parse(item.modifiers_snapshot);
+      const parsed = JSON.parse(item.modifiers_snapshot);
+      if (Array.isArray(parsed)) mods = parsed;
     } catch {}
 
-    const modsDelta = mods.reduce((sum: number, mod: any) => sum + (mod.price_delta_minor || 0), 0);
-    const lineTotal = (itemPrice + modsDelta) * item.quantity;
+    const modsDelta = mods.reduce((sum: number, mod: any) => sum + (Number.isInteger(mod?.price_delta_minor) ? mod.price_delta_minor : 0), 0);
+    const lineTotal = Math.max(0, (item.unit_price_minor + modsDelta) * item.quantity);
     subtotal += lineTotal;
 
-    // Apply item-level discounts
-    const itemDiscounts = discounts.filter(d => d.order_item_id === item.id);
     let itemDiscountSum = 0;
-    for (const d of itemDiscounts) {
-      if (d.type === 'percentage') {
-        itemDiscountSum += Math.round(lineTotal * (d.value / 100));
-      } else if (d.type === 'amount') {
-        itemDiscountSum += d.value;
-      } else if (d.type === 'comp') {
-        itemDiscountSum += lineTotal;
-      }
+    for (const d of discounts.filter((d) => d.order_item_id === item.id)) {
+      if (d.type === 'percentage') itemDiscountSum += Math.round(lineTotal * (Math.max(0, d.value) / 100));
+      else if (d.type === 'amount') itemDiscountSum += Math.max(0, d.value);
+      else if (d.type === 'comp') itemDiscountSum += lineTotal;
     }
     itemDiscountSum = Math.min(itemDiscountSum, lineTotal);
     itemDiscountsTotal += itemDiscountSum;
-    runningSubtotal += (lineTotal - itemDiscountSum);
+    runningSubtotal += lineTotal - itemDiscountSum;
   }
 
-  // Apply order-level discounts
-  const orderDiscounts = discounts.filter(d => d.order_id === orderId);
   let orderDiscountSum = 0;
-  for (const d of orderDiscounts) {
-    if (d.type === 'percentage') {
-      orderDiscountSum += Math.round(runningSubtotal * (d.value / 100));
-    } else if (d.type === 'amount') {
-      orderDiscountSum += d.value;
-    } else if (d.type === 'comp') {
-      orderDiscountSum += runningSubtotal;
-    }
+  for (const d of discounts.filter((d) => d.order_id === orderId)) {
+    if (d.type === 'percentage') orderDiscountSum += Math.round(runningSubtotal * (Math.max(0, d.value) / 100));
+    else if (d.type === 'amount') orderDiscountSum += Math.max(0, d.value);
+    else if (d.type === 'comp') orderDiscountSum += runningSubtotal;
   }
   orderDiscountSum = Math.min(orderDiscountSum, runningSubtotal);
   const netSubtotal = runningSubtotal - orderDiscountSum;
   const discount = itemDiscountsTotal + orderDiscountSum;
 
-  // Calculate tax: Fetch tax rate from Region via Branch
-  const branch = await prisma.branch.findUnique({
+  const branch = await db.branch.findUnique({
     where: { id: branchId },
     include: { region: true },
   });
-  
-  const taxRate = parseFloat(branch?.region.tax_jurisdiction_default || '0.08');
+
+  const parsedRate = parseFloat(branch?.region.tax_jurisdiction_default || '0.08');
+  const taxRate = Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate < 1 ? parsedRate : 0.08;
   const tax = Math.round(netSubtotal * taxRate);
   const total = netSubtotal + tax;
 
   return { subtotal, discount, tax, total };
 }
 
-// Helper to check if order can transition to COMPLETED
-export async function reconcileOrderCompletion(orderId: string) {
-  const order = await prisma.order.findUnique({
+// Net money held for an order: captured payments minus refund reversals (stored as negative amounts).
+export function capturedTotal(payments: { status: string; amount_minor: number }[]) {
+  return payments.filter((p) => p.status === 'captured' || p.status === 'refunded').reduce((sum, p) => sum + p.amount_minor, 0);
+}
+
+// Moves an order to COMPLETED once it is paid and served (or ready, for pre-pay channels).
+export async function reconcileOrderCompletion(orderId: string, db: Db = prisma) {
+  const order = await db.order.findUnique({
     where: { id: orderId },
     include: { payments: true, items: true },
   });
 
   if (!order) return;
+  if (TERMINAL_ORDER_STATES.includes(order.status) || order.status === 'DRAFT') return;
 
-  // Already terminal state
-  if (['COMPLETED', 'VOIDED', 'ABANDONED'].includes(order.status)) return;
-
-  // 1. Payment check: Total captured payments >= order total
-  const capturedSum = order.payments
-    .filter(p => p.status === 'captured')
-    .reduce((sum, p) => sum + p.amount_minor, 0);
-
-  const isPaid = capturedSum >= order.total_minor;
-
-  // 2. Serving check: All non-voided items are served
-  const activeItems = order.items.filter(item => item.item_status !== 'voided');
-  const allServed = activeItems.length > 0 && activeItems.every(item => item.item_status === 'served');
-
-  // Transition to COMPLETED if paid and either all served or pre-paid takeaway/delivery
+  const isPaid = capturedTotal(order.payments) >= order.total_minor;
+  const activeItems = order.items.filter((item) => item.item_status !== 'voided');
+  const allServed = activeItems.length > 0 && activeItems.every((item) => item.item_status === 'served');
   const isPrePayChannel = ['takeaway', 'delivery', 'kiosk', 'online'].includes(order.order_type);
 
   if (isPaid && (allServed || (isPrePayChannel && order.status === 'READY') || order.status === 'SERVED')) {
-    await prisma.order.update({
+    await db.order.update({
       where: { id: orderId },
-      data: {
-        status: 'COMPLETED',
-        completed_at: new Date(),
-      },
+      data: { status: 'COMPLETED', completed_at: new Date() },
     });
 
-    eventBus.publish('order.completed', { orderId });
-    console.log(`[Order] Order ${orderId} transitioned to COMPLETED.`);
+    eventBus.publish('order.completed', { orderId, branchId: order.branch_id });
   }
 }
 
-// 1. Create a Draft Order
-orderRouter.post('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const staff = req.staff!;
-  const { table_id, order_type, customer_id } = req.body;
+async function loadOrderForStaff(req: AuthenticatedRequest, id: string, include?: Prisma.OrderInclude) {
+  const order = await prisma.order.findUnique({ where: { id }, include });
+  if (!order) throw notFound('ORDER_NOT_FOUND', 'Order not found.');
+  await assertBranchAccess(req.staff!, order.branch_id);
+  return order as any;
+}
 
-  if (!order_type) {
-    return res.status(400).json({
-      error: { code: 'ORDER_TYPE_REQUIRED', message: 'Order type is required.' },
-    });
+// Resolves requested modifiers against the menu item's real modifiers. Prices always come from the DB.
+async function resolveModifiers(menuItemId: string, requested: unknown) {
+  const list = requested === undefined || requested === null ? [] : requested;
+  if (!Array.isArray(list) || list.length > 20) throw bad('VALIDATION_ERROR', 'modifiers must be an array.');
+
+  const available = await prisma.modifier.findMany({ where: { menu_item_id: menuItemId }, include: { group: true } });
+  const chosen: typeof available = [];
+  for (const raw of list) {
+    const id = typeof raw?.id === 'string' ? raw.id : typeof raw?.modifier_id === 'string' ? raw.modifier_id : null;
+    const name = typeof raw?.name === 'string' ? raw.name.trim().toLowerCase() : typeof raw === 'string' ? raw.trim().toLowerCase() : null;
+    const match = available.find((m) => (id && m.id === id) || (!id && name && m.name.toLowerCase() === name));
+    if (!match) {
+      throw unprocessable('INVALID_MODIFIER', `Modifier "${raw?.name ?? raw?.id ?? raw}" is not available for this item.`);
+    }
+    if (!chosen.some((c) => c.id === match.id)) chosen.push(match);
   }
 
+  const groups = new Map<string, { group: (typeof available)[number]['group']; count: number }>();
+  for (const m of available) groups.set(m.group_id, { group: m.group, count: 0 });
+  for (const m of chosen) groups.get(m.group_id)!.count++;
+  for (const { group, count } of groups.values()) {
+    if (count > group.max_select) throw unprocessable('INVALID_MODIFIER', `Choose at most ${group.max_select} option(s) for ${group.name}.`);
+    if (count < group.min_select) throw unprocessable('MODIFIER_REQUIRED', `Choose at least ${group.min_select} option(s) for ${group.name}.`);
+  }
+
+  return chosen.map((m) => ({ id: m.id, name: m.name, group: m.group.name, price_delta_minor: m.price_delta_minor }));
+}
+
+async function resolveTerminalId(branchId: string, requested: unknown): Promise<string> {
+  if (typeof requested === 'string' && requested) {
+    const terminal = await prisma.terminal.findUnique({ where: { id: requested } });
+    if (!terminal || terminal.branch_id !== branchId) throw bad('INVALID_TERMINAL', 'Terminal does not belong to your branch.');
+    return terminal.id;
+  }
+  const fallback = await prisma.terminal.findFirst({ where: { branch_id: branchId, type: 'pos' } });
+  if (!fallback) throw bad('TERMINAL_REQUIRED', 'terminal_id is required.');
+  return fallback.id;
+}
+
+async function assertCustomerUsable(customerId: string, companyId: string) {
+  const customer = await prisma.customer.findUnique({ where: { id: customerId } });
+  if (!customer || customer.company_id !== companyId || customer.anonymized_at) {
+    throw notFound('CUSTOMER_NOT_FOUND', 'Customer not found.');
+  }
+  return customer;
+}
+
+// 1. Create a Draft Order
+orderRouter.post('/', authenticate, requireStaff, requirePermission('order:create'), async (req: AuthenticatedRequest, res: Response) => {
+  const staff = req.staff!;
   try {
+    const order_type = requireEnum(req.body.order_type, 'order_type', ORDER_TYPES);
+    const terminalId = await resolveTerminalId(staff.branch_id, req.body.terminal_id);
+
+    let tableId: string | null = null;
+    if (req.body.table_id) {
+      const table = await prisma.table.findUnique({ where: { id: String(req.body.table_id) } });
+      if (!table || table.branch_id !== staff.branch_id) throw bad('INVALID_TABLE', 'Table not found at your branch.');
+      tableId = table.id;
+    }
+
+    let customerId: string | null = null;
+    if (req.body.customer_id) {
+      customerId = (await assertCustomerUsable(String(req.body.customer_id), staff.company_id)).id;
+    }
+
+    const clientId = optionalString(req.body.client_generated_id, 'client_generated_id', { max: 64 });
+    if (clientId) {
+      const existing = await prisma.order.findUnique({ where: { client_generated_id: clientId } });
+      if (existing) {
+        await assertBranchAccess(staff, existing.branch_id);
+        return res.json({ order: existing, cached: true });
+      }
+    }
+
     const order = await prisma.order.create({
       data: {
         branch_id: staff.branch_id,
-        table_id: table_id || null,
+        table_id: tableId,
         order_type,
         status: 'DRAFT',
-        customer_id: customer_id || null,
-        terminal_id: req.body.terminal_id || '',
+        customer_id: customerId,
+        terminal_id: terminalId,
+        client_generated_id: clientId ?? null,
       },
     });
 
+    if (tableId) {
+      await prisma.table.update({ where: { id: tableId }, data: { status: 'seated' } });
+    }
+
     res.json({ order });
   } catch (err) {
-    console.error('Create order error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to create order.' },
-    });
+    sendError(res, err, 'Failed to create order.');
   }
 });
 
 // 2. Add Items to a Draft Order
-orderRouter.post('/:id/items', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+orderRouter.post('/:id/items', authenticate, requireStaff, requirePermission('order:create'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { menu_item_id, quantity, modifiers } = req.body; // modifiers: array of modifier objects
-
-  if (!menu_item_id || !quantity) {
-    return res.status(400).json({
-      error: { code: 'BAD_REQUEST', message: 'menu_item_id and quantity are required.' },
-    });
-  }
-
   try {
-    const order = await prisma.order.findUnique({ where: { id } });
-    if (!order || order.status !== 'DRAFT') {
-      return res.status(400).json({
-        error: { code: 'INVALID_STATE', message: 'Can only modify DRAFT orders.' },
-      });
+    const menu_item_id = requireString(req.body.menu_item_id, 'menu_item_id');
+    const quantity = requireInt(req.body.quantity, 'quantity', { min: 1, max: 99 });
+
+    const order = await loadOrderForStaff(req, id);
+    if (order.status !== 'DRAFT') {
+      return res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Can only modify DRAFT orders.' } });
     }
 
     const menuItem = await prisma.menuItem.findUnique({ where: { id: menu_item_id } });
-    if (!menuItem || !menuItem.is_active) {
-      return res.status(404).json({
-        error: { code: 'MENU_ITEM_NOT_FOUND', message: 'Active Menu item not found.' },
-      });
+    if (!menuItem || !menuItem.is_active || menuItem.company_id !== req.staff!.company_id) {
+      return res.status(404).json({ error: { code: 'MENU_ITEM_NOT_FOUND', message: 'Active Menu item not found.' } });
     }
 
-    // Check branch overrides (86d list)
     const override = await prisma.menuItemBranchOverride.findUnique({
-      where: {
-        menu_item_id_branch_id: {
-          menu_item_id,
-          branch_id: order.branch_id,
-        },
-      },
+      where: { menu_item_id_branch_id: { menu_item_id, branch_id: order.branch_id } },
     });
 
     if (override?.is_86d || override?.is_available === false) {
       return res.status(422).json({
-        error: {
-          code: 'MENU_ITEM_86D',
-          message: `Menu item "${menuItem.name}" is currently 86'd (out of stock) at this branch.`,
-        },
+        error: { code: 'MENU_ITEM_86D', message: `Menu item "${menuItem.name}" is currently 86'd (out of stock) at this branch.` },
       });
     }
 
-    // Determine unit price (look for override or use base)
+    const modifiers = await resolveModifiers(menuItem.id, req.body.modifiers);
     const price = override?.price_override_minor ?? menuItem.base_price_minor;
 
     const orderItem = await prisma.orderItem.create({
@@ -214,7 +270,7 @@ orderRouter.post('/:id/items', authenticate, async (req: AuthenticatedRequest, r
         recipe_version_snapshot: menuItem.recipe_version,
         quantity,
         unit_price_minor: price,
-        modifiers_snapshot: JSON.stringify(modifiers || []),
+        modifiers_snapshot: JSON.stringify(modifiers),
         station: menuItem.station,
         item_status: 'new',
       },
@@ -222,158 +278,153 @@ orderRouter.post('/:id/items', authenticate, async (req: AuthenticatedRequest, r
 
     res.json({ orderItem });
   } catch (err) {
-    console.error('Add item error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to add item to order.' },
-    });
+    sendError(res, err, 'Failed to add item to order.');
   }
 });
 
 // 3. Place Order (DRAFT -> PLACED)
-orderRouter.post('/:id/place', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+orderRouter.post('/:id/place', authenticate, requireStaff, requirePermission('order:create'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const staff = req.staff!;
 
   try {
-    const order = await prisma.order.findUnique({
-      where: { id },
-      include: { items: true },
-    });
+    const order = await loadOrderForStaff(req, id, { items: true });
 
-    if (!order || order.status !== 'DRAFT') {
-      return res.status(400).json({
-        error: { code: 'INVALID_STATE', message: 'Order must be in DRAFT to place.' },
-      });
+    if (order.status !== 'DRAFT') {
+      return res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Order must be in DRAFT to place.' } });
     }
-
     if (order.items.length === 0) {
-      return res.status(400).json({
-        error: { code: 'EMPTY_ORDER', message: 'Cannot place an order with no items.' },
-      });
+      return res.status(400).json({ error: { code: 'EMPTY_ORDER', message: 'Cannot place an order with no items.' } });
     }
 
-    // Calculate totals
-    const { subtotal, discount, tax, total } = await calculateOrderTotals(id, order.branch_id);
-
-    const placedOrder = await prisma.order.update({
-      where: { id },
-      data: {
-        status: 'PLACED',
-        subtotal_minor: subtotal,
-        discount_minor: discount,
-        tax_minor: tax,
-        total_minor: total,
-      },
-      include: { items: true },
+    const placedOrder = await prisma.$transaction(async (tx) => {
+      const { subtotal, discount, tax, total } = await calculateOrderTotals(id, order.branch_id, tx);
+      const updated = await tx.order.update({
+        where: { id },
+        data: { status: 'PLACED', subtotal_minor: subtotal, discount_minor: discount, tax_minor: tax, total_minor: total },
+        include: { items: true },
+      });
+      if (updated.table_id) {
+        await tx.table.update({ where: { id: updated.table_id }, data: { status: 'ordered' } });
+      }
+      return updated;
     });
 
-    eventBus.publish('order.placed', { order: placedOrder, staffId: staff.id });
-
-    // If table assigned, mark table as ordered
-    if (placedOrder.table_id) {
-      await prisma.table.update({
-        where: { id: placedOrder.table_id },
-        data: { status: 'ordered' },
-      });
-    }
+    eventBus.publish('order.placed', { order: placedOrder, branchId: placedOrder.branch_id, staffId: staff.id });
 
     res.json({ order: placedOrder });
   } catch (err) {
-    console.error('Place order error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to place order.' },
-    });
+    sendError(res, err, 'Failed to place order.');
+  }
+});
+
+// 3b. Abandon a draft that was never placed (e.g. checkout failed midway)
+orderRouter.post('/:id/abandon', authenticate, requireStaff, requirePermission('order:create'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const order = await loadOrderForStaff(req, req.params.id);
+    if (order.status !== 'DRAFT') {
+      return res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Only DRAFT orders can be abandoned.' } });
+    }
+    const updated = await prisma.order.update({ where: { id: order.id }, data: { status: 'ABANDONED' } });
+    if (order.table_id) {
+      await prisma.table.update({ where: { id: order.table_id }, data: { status: 'free' } });
+    }
+    res.json({ order: updated });
+  } catch (err) {
+    sendError(res, err, 'Failed to abandon order.');
   }
 });
 
 // 4. Update Order Item KDS Status (driving the state transitions)
-orderRouter.post('/:id/items/:itemId/status', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+orderRouter.post('/:id/items/:itemId/status', authenticate, requireAnyPermission('kds:bump', 'order:create'), async (req: AuthenticatedRequest, res: Response) => {
   const { id, itemId } = req.params;
-  const { status } = req.body; // 'acknowledged' | 'in_progress' | 'ready' | 'served' | 'voided'
-
-  const validStatuses = ['acknowledged', 'in_progress', 'ready', 'served', 'voided'];
-  if (!status || !validStatuses.includes(status)) {
-    return res.status(400).json({
-      error: { code: 'INVALID_STATUS', message: `Status must be one of: ${validStatuses.join(', ')}` },
-    });
-  }
+  const validStatuses = ['acknowledged', 'in_progress', 'ready', 'served', 'voided'] as const;
 
   try {
-    const order = await prisma.order.findUnique({
-      where: { id },
-      include: { items: true },
-    });
+    const status = requireEnum(req.body.status, 'status', validStatuses);
+    const order = await loadOrderForStaff(req, id, { items: true });
 
-    if (!order || ['VOIDED', 'ABANDONED', 'COMPLETED'].includes(order.status)) {
+    if (['VOIDED', 'ABANDONED', 'COMPLETED', 'REFUNDED', 'DRAFT'].includes(order.status)) {
       return res.status(400).json({
-        error: { code: 'INVALID_ORDER_STATE', message: 'Cannot transition items of a completed, voided, or abandoned order.' },
+        error: { code: 'INVALID_ORDER_STATE', message: 'Cannot transition items of a draft, completed, voided, or abandoned order.' },
       });
     }
 
-    const item = order.items.find(i => i.id === itemId);
+    const item = order.items.find((i: any) => i.id === itemId);
     if (!item) {
-      return res.status(404).json({
-        error: { code: 'ITEM_NOT_FOUND', message: 'Order item not found.' },
-      });
+      return res.status(404).json({ error: { code: 'ITEM_NOT_FOUND', message: 'Order item not found.' } });
     }
-
-    // Enforce strict monotonic state machine transitions
-    const statusOrder = ['new', 'acknowledged', 'in_progress', 'ready', 'served'];
-    const currentIdx = statusOrder.indexOf(item.item_status);
-    const targetIdx = statusOrder.indexOf(status);
 
     if (item.item_status === 'served' || item.item_status === 'voided') {
       return res.status(422).json({
-        error: {
-          code: 'INVALID_STATE_TRANSITION',
-          message: `Cannot transition order item from terminal state "${item.item_status}".`,
-        },
+        error: { code: 'INVALID_STATE_TRANSITION', message: `Cannot transition order item from terminal state "${item.item_status}".` },
       });
     }
 
-    if (status === 'voided') {
-      // voided is allowed from any non-served state
-    } else {
-      if (targetIdx <= currentIdx) {
-        return res.status(422).json({
-          error: {
-            code: 'INVALID_STATE_TRANSITION',
-            message: `Cannot transition order item backward from "${item.item_status}" to "${status}".`,
-          },
+    const statusOrder = ['new', 'acknowledged', 'in_progress', 'ready', 'served'];
+    if (status !== 'voided' && statusOrder.indexOf(status) <= statusOrder.indexOf(item.item_status)) {
+      return res.status(422).json({
+        error: { code: 'INVALID_STATE_TRANSITION', message: `Cannot transition order item backward from "${item.item_status}" to "${status}".` },
+      });
+    }
+
+    // Voiding a single item that already started prep is a void: it needs a manager.
+    if (status === 'voided' && !req.staff!.permissions.includes('order:void')) {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Voiding an item requires the order:void permission.' } });
+    }
+
+    // Entering prep (directly or by skipping states) deducts stock in the same transaction.
+    const entersPrep = ['in_progress', 'ready', 'served'].includes(status) && ['new', 'acknowledged'].includes(item.item_status);
+
+    let alerts: StockAlert[] = [];
+    const result = await prisma.$transaction(async (tx) => {
+      if (entersPrep) {
+        alerts = await deductStockForOrderItem(tx, {
+          orderItemId: item.id,
+          branchId: order.branch_id,
+          menuItemId: item.menu_item_id,
+          quantity: item.quantity,
+          recipeVersion: item.recipe_version_snapshot,
+          modifiersSnapshot: item.modifiers_snapshot,
+          actorId: req.staff!.id,
         });
       }
-    }
 
-    // If KDS bumps item past 'in_progress' directly to 'ready' or 'served',
-    // we must programmatically trigger the 'in_progress' event to ensure inventory is deducted.
-    const isTransitioningThroughPrep =
-      ['in_progress', 'ready', 'served'].includes(status) &&
-      ['new', 'acknowledged'].includes(item.item_status);
+      const updatedItem = await tx.orderItem.update({ where: { id: itemId }, data: { item_status: status } });
 
-    if (isTransitioningThroughPrep) {
-      eventBus.publish('order.item.status_changed', {
-        orderId: order.id,
-        branchId: order.branch_id,
-        itemId: item.id,
-        menuItemId: item.menu_item_id,
-        quantity: item.quantity,
-        recipeVersionSnapshot: item.recipe_version_snapshot,
-        modifiersSnapshot: item.modifiers_snapshot,
-        status: 'in_progress',
-        staffId: req.staff!.id,
-      });
+      const allItems = await tx.orderItem.findMany({ where: { order_id: order.id } });
+      const activeItems = allItems.filter((i) => i.item_status !== 'voided');
 
-      // Wait a tiny bit for the event loop/prisma writes to register before proceeding
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+      let nextOrderStatus = order.status;
+      if (activeItems.length === 0) {
+        nextOrderStatus = 'VOIDED';
+      } else if (activeItems.every((i) => i.item_status === 'served')) {
+        nextOrderStatus = 'SERVED';
+        if (order.table_id) await tx.table.update({ where: { id: order.table_id }, data: { status: 'dirty' } });
+      } else if (activeItems.every((i) => i.item_status === 'ready' || i.item_status === 'served')) {
+        nextOrderStatus = 'READY';
+      } else if (activeItems.some((i) => ['in_progress', 'acknowledged', 'ready', 'served'].includes(i.item_status))) {
+        if (order.status === 'PLACED') nextOrderStatus = 'IN_PREPARATION';
+      }
 
-    // Update status
-    const updatedItem = await prisma.orderItem.update({
-      where: { id: itemId },
-      data: { item_status: status },
+      if (status === 'voided') {
+        // Item total changed: recompute order totals.
+        const totals = await calculateOrderTotals(order.id, order.branch_id, tx);
+        await tx.order.update({
+          where: { id: order.id },
+          data: { subtotal_minor: totals.subtotal, discount_minor: totals.discount, tax_minor: totals.tax, total_minor: totals.total },
+        });
+        await reverseStockForOrderItem(tx, item.id, req.staff!.id);
+      }
+
+      if (nextOrderStatus !== order.status) {
+        await tx.order.update({ where: { id: order.id }, data: { status: nextOrderStatus } });
+      }
+
+      await reconcileOrderCompletion(order.id, tx);
+      return { updatedItem, nextOrderStatus };
     });
 
-    // Emit event: if transitioned to in_progress, it triggers inventory stock deduction!
     eventBus.publish('order.item.status_changed', {
       orderId: order.id,
       branchId: order.branch_id,
@@ -385,324 +436,266 @@ orderRouter.post('/:id/items/:itemId/status', authenticate, async (req: Authenti
       status,
       staffId: req.staff!.id,
     });
+    publishAlerts(alerts);
 
-    // Roll up order state
-    const allItems = await prisma.orderItem.findMany({ where: { order_id: order.id } });
-    const activeItems = allItems.filter(i => i.item_status !== 'voided');
-
-    let nextOrderStatus = order.status;
-
-    if (activeItems.length === 0) {
-      nextOrderStatus = 'VOIDED';
-    } else if (activeItems.every(i => i.item_status === 'served')) {
-      nextOrderStatus = 'SERVED';
-      if (order.table_id) {
-        await prisma.table.update({ where: { id: order.table_id }, data: { status: 'dirty' } });
-      }
-    } else if (activeItems.every(i => i.item_status === 'ready' || i.item_status === 'served')) {
-      nextOrderStatus = 'READY';
-    } else if (activeItems.some(i => i.item_status === 'in_progress' || i.item_status === 'acknowledged')) {
-      if (order.status === 'PLACED') {
-        nextOrderStatus = 'IN_PREPARATION';
-      }
-    }
-
-    if (nextOrderStatus !== order.status) {
-      await prisma.order.update({
-        where: { id: order.id },
-        data: { status: nextOrderStatus },
-      });
-    }
-
-    // Reconcile complete order
-    await reconcileOrderCompletion(order.id);
-
-    res.json({ item: updatedItem, order_status: nextOrderStatus });
+    res.json({ item: result.updatedItem, order_status: result.nextOrderStatus });
   } catch (err) {
-    console.error('Update item status error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to update item status.' },
-    });
+    sendError(res, err, 'Failed to update item status.');
   }
 });
 
-// 5. Void Order (PLACED -> VOIDED) - Requires Manager PIN
-orderRouter.post('/:id/void', authenticate, requireManagerApproval, async (req: AuthenticatedRequest, res: Response) => {
+// 5. Void Order - Requires Manager PIN. Paid orders must be refunded instead.
+orderRouter.post('/:id/void', authenticate, requireStaff, requireManagerApproval, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { reason } = req.body;
-
-  if (!reason) {
-    return res.status(400).json({
-      error: { code: 'REASON_REQUIRED', message: 'A void reason is required.' },
-    });
-  }
 
   try {
-    const order = await prisma.order.findUnique({
-      where: { id },
-      include: { items: true },
-    });
+    const reason = requireString(req.body.reason, 'reason', { max: 500 });
+    const order = await loadOrderForStaff(req, id, { items: true, payments: true, discounts: true });
 
-    if (!order || ['VOIDED', 'COMPLETED', 'ABANDONED'].includes(order.status)) {
-      return res.status(400).json({
-        error: { code: 'INVALID_STATE', message: 'Order is already closed or completed.' },
-      });
+    if (TERMINAL_ORDER_STATES.includes(order.status)) {
+      return res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Order is already closed or completed.' } });
+    }
+    if (capturedTotal(order.payments) > 0) {
+      throw conflict('REFUND_REQUIRED', 'This order has captured payments. Refund them before voiding.');
     }
 
-    // Set order to VOIDED
-    const voidedOrder = await prisma.order.update({
-      where: { id },
-      data: { status: 'VOIDED' },
+    const voidedOrder = await prisma.$transaction(async (tx) => {
+      const updated = await tx.order.update({ where: { id }, data: { status: 'VOIDED' } });
+      await tx.orderItem.updateMany({ where: { order_id: id }, data: { item_status: 'voided' } });
+
+      for (const item of order.items) {
+        await reverseStockForOrderItem(tx, item.id, req.staff!.id);
+      }
+
+      // Give back coupon usage
+      for (const d of order.discounts.filter((d: any) => d.reason.startsWith(COUPON_PREFIX))) {
+        const code = d.reason.substring(COUPON_PREFIX.length);
+        await tx.coupon.updateMany({ where: { code, used_count: { gt: 0 } }, data: { used_count: { decrement: 1 } } });
+      }
+
+      if (order.table_id) {
+        await tx.table.update({ where: { id: order.table_id }, data: { status: 'free' } });
+      }
+
+      await writeAuditLog(
+        {
+          actorId: req.staff!.id,
+          action: 'order.void',
+          entityType: 'Order',
+          entityId: id,
+          before: { status: order.status, total_minor: order.total_minor },
+          after: { status: 'VOIDED' },
+          reason: `Approved by Manager ${req.manager!.name}. Reason: ${reason}`,
+        },
+        tx,
+      );
+      return updated;
     });
 
-    // Void all items
-    await prisma.orderItem.updateMany({
-      where: { order_id: id },
-      data: { item_status: 'voided' },
-    });
-
-    // Reset table status to free if seated
-    if (order.table_id) {
-      await prisma.table.update({
-        where: { id: order.table_id },
-        data: { status: 'free' },
-      });
-    }
-
-    // Log the void
-    await writeAuditLog({
-      actorId: req.staff!.id,
-      action: 'order.void',
-      entityType: 'Order',
-      entityId: id,
-      before: order,
-      after: voidedOrder,
-      reason: `Approved by Manager ${req.manager!.name}. Reason: ${reason}`,
-    });
-
-    eventBus.publish('order.voided', { orderId: id, reason, approvedBy: req.manager!.id });
+    eventBus.publish('order.voided', { orderId: id, branchId: order.branch_id, reason, approvedBy: req.manager!.id });
 
     res.json({ order: voidedOrder });
   } catch (err) {
-    console.error('Void order error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to void order.' },
+    sendError(res, err, 'Failed to void order.');
+  }
+});
+
+// 5b. Attach a customer (for loyalty) to an open order
+orderRouter.post('/:id/customer', authenticate, requireStaff, requirePermission('order:create'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const order = await loadOrderForStaff(req, req.params.id);
+    if (TERMINAL_ORDER_STATES.includes(order.status)) {
+      return res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Cannot change the customer of a closed order.' } });
+    }
+    let customerId: string | null = null;
+    if (req.body.customer_id) {
+      customerId = (await assertCustomerUsable(String(req.body.customer_id), req.staff!.company_id)).id;
+    }
+    const updated = await prisma.order.update({
+      where: { id: order.id },
+      data: { customer_id: customerId },
+      include: { customer: { include: { loyalty_account: true } } },
     });
+    res.json({ order: updated });
+  } catch (err) {
+    sendError(res, err, 'Failed to attach customer.');
   }
 });
 
 // 6. Get Single Order Details
-orderRouter.get('/:id', authenticate, async (req, res) => {
+orderRouter.get('/:id', authenticate, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const order = await prisma.order.findUnique({
-      where: { id: req.params.id },
-      include: {
-        items: { include: { menu_item: true } },
-        payments: true,
-        discounts: true,
-      },
+    const order = await loadOrderForStaff(req, req.params.id, {
+      items: { include: { menu_item: true } },
+      payments: true,
+      discounts: true,
     });
-
-    if (!order) {
-      return res.status(404).json({
-        error: { code: 'ORDER_NOT_FOUND', message: 'Order not found.' },
-      });
-    }
-
     res.json({ order });
   } catch (err) {
-    console.error('Get order error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to get order details.' },
-    });
+    sendError(res, err, 'Failed to get order details.');
   }
 });
 
-// 7. List Orders (Cursor-based pagination)
+// 7. List Orders (Cursor-based pagination). ?status=active returns only open kitchen orders.
 orderRouter.get('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const limit = parseInt(req.query.limit as string) || 10;
-  const cursor = req.query.cursor as string;
-  let branchId = req.query.branchId as string;
-  if (!branchId && req.staff) {
-    branchId = req.staff.branch_id;
-  }
-
-  const where: any = {};
-  if (branchId) {
-    where.branch_id = branchId;
-  }
-
   try {
+    const limit = clampLimit(req.query.limit, 10, 100);
+    const cursor = typeof req.query.cursor === 'string' && req.query.cursor ? req.query.cursor : undefined;
+    const branchId = await resolveBranchId(req.staff!, req.query.branchId);
+
+    const where: Prisma.OrderWhereInput = { branch_id: branchId };
+    if (req.query.status === 'active') {
+      where.status = { in: ACTIVE_ORDER_STATES };
+    } else if (typeof req.query.status === 'string' && req.query.status) {
+      where.status = { in: req.query.status.split(',').map((s) => s.trim().toUpperCase()) };
+    }
+
     const orders = await prisma.order.findMany({
       where,
       take: limit,
       skip: cursor ? 1 : 0,
       cursor: cursor ? { id: cursor } : undefined,
-      orderBy: { created_at: 'desc' },
+      orderBy: { created_at: req.query.status === 'active' ? 'asc' : 'desc' },
       include: {
         payments: true,
-        items: {
-          include: {
-            menu_item: true,
-          },
-        },
+        items: { include: { menu_item: true } },
       },
     });
 
     const nextCursor = orders.length === limit ? orders[orders.length - 1].id : null;
-
-    res.json({
-      orders,
-      next_cursor: nextCursor,
-    });
+    res.json({ orders, next_cursor: nextCursor });
   } catch (err) {
-    console.error('List orders error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to list orders.' },
-    });
+    sendError(res, err, 'Failed to list orders.');
   }
 });
 
-// 8. Apply Coupon to Order
-orderRouter.post('/:id/coupons', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+// 8. Apply Coupon to an order (DRAFT, or PLACED with nothing paid yet)
+orderRouter.post('/:id/coupons', authenticate, requireStaff, requirePermission('order:create'), async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { code } = req.body;
-
-  if (!code) {
-    return res.status(400).json({
-      error: { code: 'COUPON_CODE_REQUIRED', message: 'Coupon code is required.' },
-    });
-  }
-
   try {
-    const order = await prisma.order.findUnique({
-      where: { id },
-    });
+    const code = requireString(req.body.code, 'code', { max: 32 }).toUpperCase();
+    const order = await loadOrderForStaff(req, id, { payments: true, discounts: true });
 
-    if (!order || order.status !== 'DRAFT') {
+    const editable = order.status === 'DRAFT' || (order.status === 'PLACED' && capturedTotal(order.payments) === 0);
+    if (!editable) {
       return res.status(400).json({
-        error: { code: 'INVALID_STATE', message: 'Coupon can only be applied to DRAFT orders.' },
+        error: { code: 'INVALID_STATE', message: 'Coupons can only be applied before any payment is taken.' },
       });
     }
 
-    const coupon = await prisma.coupon.findUnique({
-      where: { code },
+    const updatedOrder = await prisma.$transaction(async (tx) => {
+      const coupon = await tx.coupon.findUnique({ where: { code } });
+      if (!coupon) throw notFound('COUPON_NOT_FOUND', 'Coupon code not found.');
+
+      const now = new Date();
+      if (coupon.valid_from && now < coupon.valid_from) throw bad('COUPON_NOT_ACTIVE', 'Coupon is not active yet.');
+      if (coupon.valid_to && now > coupon.valid_to) throw bad('COUPON_EXPIRED', 'Coupon has expired.');
+
+      let rules: any = {};
+      try {
+        rules = JSON.parse(coupon.rules);
+      } catch {}
+      const discountType = ['percentage', 'amount', 'comp'].includes(rules.type) ? rules.type : 'percentage';
+      const discountValue = Number.isInteger(rules.value) && rules.value >= 0 ? rules.value : 0;
+
+      const existing = order.discounts.find((d: any) => d.reason.startsWith(COUPON_PREFIX));
+      const alreadyThisCoupon = existing && existing.reason === `${COUPON_PREFIX}${code}`;
+
+      if (!alreadyThisCoupon) {
+        // Reserve a use atomically; fails when the limit is reached.
+        const reserved = await tx.coupon.updateMany({
+          where: { id: coupon.id, used_count: { lt: coupon.usage_limit } },
+          data: { used_count: { increment: 1 } },
+        });
+        if (reserved.count === 0) throw bad('COUPON_LIMIT_REACHED', 'Coupon usage limit has been reached.');
+
+        // One active coupon per order: release the previous one.
+        if (existing) {
+          const oldCode = existing.reason.substring(COUPON_PREFIX.length);
+          await tx.coupon.updateMany({ where: { code: oldCode, used_count: { gt: 0 } }, data: { used_count: { decrement: 1 } } });
+          await tx.discount.delete({ where: { id: existing.id } });
+        }
+
+        await tx.discount.create({
+          data: { order_id: id, type: discountType, value: discountValue, approved_by: req.staff!.id, reason: `${COUPON_PREFIX}${code}` },
+        });
+      }
+
+      if (order.status === 'PLACED') {
+        const totals = await calculateOrderTotals(id, order.branch_id, tx);
+        return tx.order.update({
+          where: { id },
+          data: { subtotal_minor: totals.subtotal, discount_minor: totals.discount, tax_minor: totals.tax, total_minor: totals.total },
+        });
+      }
+      return tx.order.findUnique({ where: { id } });
     });
 
-    if (!coupon) {
-      return res.status(404).json({
-        error: { code: 'COUPON_NOT_FOUND', message: 'Coupon code not found.' },
-      });
-    }
-
-    // Check dates
-    const now = new Date();
-    if (coupon.valid_from && now < new Date(coupon.valid_from)) {
-      return res.status(400).json({
-        error: { code: 'COUPON_NOT_ACTIVE', message: 'Coupon is not active yet.' },
-      });
-    }
-    if (coupon.valid_to && now > new Date(coupon.valid_to)) {
-      return res.status(400).json({
-        error: { code: 'COUPON_EXPIRED', message: 'Coupon has expired.' },
-      });
-    }
-
-    // Check usage limits
-    if (coupon.usage_limit && coupon.used_count >= coupon.usage_limit) {
-      return res.status(400).json({
-        error: { code: 'COUPON_LIMIT_REACHED', message: 'Coupon usage limit has been reached.' },
-      });
-    }
-
-    // Parse coupon rules to see value and type
-    let couponRules: any = {};
-    try {
-      couponRules = typeof coupon.rules === 'string' ? JSON.parse(coupon.rules) : coupon.rules;
-    } catch {}
-
-    const discountType = couponRules.type || 'percentage'; // "percentage" | "amount" | "comp"
-    const discountValue = couponRules.value || 0; // value
-
-    // Remove any existing coupon discounts for this order to satisfy "one active coupon" policy
-    await prisma.discount.deleteMany({
-      where: {
-        order_id: id,
-        reason: { startsWith: 'Coupon:' },
-      },
-    });
-
-    // Create a discount entry linked to the order
-    await prisma.discount.create({
-      data: {
-        order_id: id,
-        type: discountType,
-        value: discountValue,
-        approved_by: req.staff!.id,
-        reason: `Coupon: ${code}`,
-      },
-    });
-
-    // Increment usage count of the coupon
-    await prisma.coupon.update({
-      where: { id: coupon.id },
-      data: { used_count: { increment: 1 } },
-    });
-
-    res.json({ message: 'Coupon applied successfully.' });
+    res.json({ message: 'Coupon applied successfully.', order: updatedOrder });
   } catch (err) {
-    console.error('Apply coupon error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to apply coupon.' },
-    });
+    sendError(res, err, 'Failed to apply coupon.');
   }
 });
 
 // 9. Coupon CRUD - List all coupons
-orderRouter.get('/coupons/list', authenticate, async (req, res) => {
+orderRouter.get('/coupons/list', authenticate, requirePermission('promo:manage'), async (req, res) => {
   try {
-    const coupons = await prisma.coupon.findMany({
-      orderBy: { code: 'asc' },
-    });
+    const coupons = await prisma.coupon.findMany({ orderBy: { code: 'asc' } });
     res.json({ coupons });
   } catch (err) {
-    console.error('List coupons error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list coupons.' } });
+    sendError(res, err, 'Failed to list coupons.');
   }
 });
 
-// 10. Coupon CRUD - Create a coupon
-orderRouter.post('/coupons/create', authenticate, async (req, res) => {
-  const { code, rules, valid_from, valid_to, usage_limit } = req.body;
-  if (!code || !rules) {
-    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'code and rules are required.' } });
+function parseCouponRules(rules: unknown) {
+  let r: any = rules;
+  if (typeof rules === 'string') {
+    try {
+      r = JSON.parse(rules);
+    } catch {
+      throw bad('VALIDATION_ERROR', 'rules must be valid JSON.');
+    }
   }
+  const type = requireEnum(r?.type, 'rules.type', ['percentage', 'amount', 'comp'] as const);
+  let value = 0;
+  if (type === 'percentage') value = requireInt(r.value, 'rules.value', { min: 1, max: 100 });
+  if (type === 'amount') value = requireInt(r.value, 'rules.value', { min: 1, max: 1_000_000 });
+  return { type, value };
+}
+
+// 10. Coupon CRUD - Create a coupon
+orderRouter.post('/coupons/create', authenticate, requireStaff, requirePermission('promo:manage'), async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const code = requireString(req.body.code, 'code', { max: 32 }).toUpperCase();
+    if (!/^[A-Z0-9_-]{3,32}$/.test(code)) throw bad('VALIDATION_ERROR', 'Coupon code must be 3-32 letters, numbers, dashes or underscores.');
+    const rules = parseCouponRules(req.body.rules);
+    const validFrom = new Date(req.body.valid_from || Date.now());
+    const validTo = new Date(req.body.valid_to || Date.now() + 30 * 24 * 60 * 60 * 1000);
+    if (isNaN(validFrom.getTime()) || isNaN(validTo.getTime()) || validTo <= validFrom) {
+      throw bad('VALIDATION_ERROR', 'valid_to must be a date after valid_from.');
+    }
+    const usageLimit = req.body.usage_limit === undefined || req.body.usage_limit === '' ? 100 : requireInt(req.body.usage_limit, 'usage_limit', { min: 1, max: 1_000_000 });
+
+    const existing = await prisma.coupon.findUnique({ where: { code } });
+    if (existing) throw conflict('COUPON_EXISTS', 'A coupon with this code already exists.');
+
     const coupon = await prisma.coupon.create({
-      data: {
-        code: code.toUpperCase(),
-        rules: typeof rules === 'string' ? rules : JSON.stringify(rules),
-        valid_from: new Date(valid_from || Date.now()),
-        valid_to: new Date(valid_to || Date.now() + 30 * 24 * 60 * 60 * 1000),
-        usage_limit: parseInt(usage_limit) || 100,
-      },
+      data: { code, rules: JSON.stringify(rules), valid_from: validFrom, valid_to: validTo, usage_limit: usageLimit },
     });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'coupon.create', entityType: 'Coupon', entityId: coupon.id, after: coupon });
     res.json({ coupon });
-  } catch (err: any) {
-    console.error('Create coupon error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create coupon.' } });
+  } catch (err) {
+    sendError(res, err, 'Failed to create coupon.');
   }
 });
 
 // 11. Coupon CRUD - Delete/Expire a coupon
-orderRouter.post('/coupons/delete/:id', authenticate, async (req, res) => {
+orderRouter.post('/coupons/delete/:id', authenticate, requireStaff, requirePermission('promo:manage'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    await prisma.coupon.delete({
-      where: { id: req.params.id },
-    });
+    const coupon = await prisma.coupon.delete({ where: { id: req.params.id } });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'coupon.delete', entityType: 'Coupon', entityId: coupon.id, before: coupon });
     res.json({ message: 'Coupon deleted successfully.' });
   } catch (err) {
-    console.error('Delete coupon error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to delete coupon.' } });
+    sendError(res, err, 'Failed to delete coupon.');
   }
 });

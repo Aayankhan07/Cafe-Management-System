@@ -6,8 +6,40 @@ import {
   Badge,
   Modal
 } from '@cafeos/design-system';
+import { SalesReportTab, TablesTab, CustomersTab } from './tabs';
 
-const API_BASE = 'http://localhost:4000/api';
+const API_BASE: string = import.meta.env.VITE_API_BASE ?? 'http://localhost:4000/api';
+
+// Shared inline style for compact selects inside table rows / modal line editors
+// (same look as the Draft PO line selects).
+const compactSelectStyle: React.CSSProperties = {
+  height: '38px',
+  borderRadius: '8px',
+  padding: '0 8px',
+  border: 'none',
+  backgroundColor: 'var(--bg-base)',
+  color: 'var(--text-primary)',
+  fontSize: '13px',
+  outline: 'none'
+};
+
+// Same look as the full-width selects in the existing modals.
+const modalSelectStyle: React.CSSProperties = {
+  width: '100%',
+  height: '44px',
+  borderRadius: '12px',
+  padding: '0 12px',
+  border: 'none',
+  backgroundColor: 'var(--bg-base)',
+  color: 'var(--text-primary)',
+  boxShadow: 'inset var(--shadow-dark)',
+  fontSize: '14px',
+  outline: 'none'
+};
+
+const modalLabelStyle: React.CSSProperties = { fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' };
+
+const MENU_STATIONS = ['espresso', 'kitchen'];
 
 interface KPIS {
   today_sales_minor: number;
@@ -23,6 +55,12 @@ interface Ingredient {
   reorder_point: number;
   reorder_qty: number;
   current_stock_qty: number;
+  unit_cost_minor?: number;
+}
+
+interface HourlyReport {
+  hourly: { hour: number; revenue_minor: number }[];
+  order_types: Record<string, number>;
 }
 
 interface COGSItem {
@@ -49,14 +87,15 @@ interface AuditLog {
 
 export default function App() {
   // Authentication
-  const [email, setEmail] = useState('admin@cafeos.dev');
-  const [password, setPassword] = useState('CafeOS-2026-Secure!');
+  // Dev builds prefill the seeded admin account; production builds start empty.
+  const [email, setEmail] = useState(import.meta.env.DEV ? 'admin@cafeos.com' : '');
+  const [password, setPassword] = useState(import.meta.env.DEV ? 'admin123' : '');
   const [token, setToken] = useState<string | null>(null);
   const [authError, setAuthError] = useState('');
   const [staffProfile, setStaffProfile] = useState<any>(null);
 
   // Active View
-  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches' | 'staff' | 'coupons' | 'purchase_orders'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'inventory' | 'cogs' | 'audit' | 'menu' | 'branches' | 'staff' | 'coupons' | 'purchase_orders' | 'sales_report' | 'tables' | 'customers'>('analytics');
 
   // View States
   const [kpis, setKpis] = useState<KPIS | null>(null);
@@ -142,6 +181,45 @@ export default function App() {
   const [editStaffPassword, setEditStaffPassword] = useState('');
   const [editStaffBranchId, setEditStaffBranchId] = useState('');
 
+  // Analytics: server-side hourly sales + order type mix
+  const [hourlyReport, setHourlyReport] = useState<HourlyReport | null>(null);
+
+  // Menu: new category
+  const [newCategoryName, setNewCategoryName] = useState('');
+
+  // Menu: edit item modal
+  const [editingMenuItem, setEditingMenuItem] = useState<any | null>(null);
+  const [editItemName, setEditItemName] = useState('');
+  const [editItemPrice, setEditItemPrice] = useState('');
+  const [editItemCategoryId, setEditItemCategoryId] = useState('');
+  const [editItemStation, setEditItemStation] = useState('kitchen');
+  const [editItemModifiers, setEditItemModifiers] = useState<any[]>([]);
+  const [modifierGroups, setModifierGroups] = useState<any[]>([]);
+  const [newModGroupId, setNewModGroupId] = useState('');
+  const [newModName, setNewModName] = useState('');
+  const [newModPrice, setNewModPrice] = useState('0.00');
+  const [editRecipeLines, setEditRecipeLines] = useState<{ ingredient_id: string; qty: string; label?: string }[]>([]);
+
+  // Menu: branch override drafts (local price in dollars, keyed by item id)
+  const [overridePriceDrafts, setOverridePriceDrafts] = useState<Record<string, string>>({});
+
+  // Inventory: edit ingredient settings + transfer
+  const [editingIngredient, setEditingIngredient] = useState<Ingredient | null>(null);
+  const [editIngUnitCost, setEditIngUnitCost] = useState('');
+  const [editIngReorderPoint, setEditIngReorderPoint] = useState('');
+  const [transferringIngredient, setTransferringIngredient] = useState<Ingredient | null>(null);
+  const [transferToBranchId, setTransferToBranchId] = useState('');
+  const [transferQty, setTransferQty] = useState('');
+
+  // Purchase orders: partial receive modal
+  const [receivingPO, setReceivingPO] = useState<any | null>(null);
+  const [receiveQtys, setReceiveQtys] = useState<Record<string, string>>({});
+
+  const permissions: string[] = staffProfile?.permissions || [];
+  const hasPermission = (perm: string) => permissions.includes(perm);
+  const canEditMenu = hasPermission('menu:edit');
+  const canOverrideMenu = hasPermission('menu:override');
+
   // Trigger loads when token, tab, or selected branch changes
   useEffect(() => {
     if (token) {
@@ -153,14 +231,17 @@ export default function App() {
     if (activeTab === 'analytics') {
       fetchKPIs();
       fetchOrders();
+      fetchHourlyReport();
     } else if (activeTab === 'inventory') {
       fetchIngredients();
+      if (branches.length === 0) fetchBranches(token || '');
     } else if (activeTab === 'cogs') {
       fetchCOGS();
     } else if (activeTab === 'audit') {
       fetchAuditLogs();
     } else if (activeTab === 'menu') {
       fetchMenu();
+      if (canEditMenu) fetchIngredients();
     } else if (activeTab === 'branches') {
       fetchBranches(token || '');
     } else if (activeTab === 'staff') {
@@ -176,21 +257,17 @@ export default function App() {
 
   const getHourlySalesData = () => {
     const hours = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]; // 8 AM to 7 PM
+    // Revenue per hour comes from GET /reports/hourly (all of today's orders, branch timezone)
     const hourlyRevenue = hours.map(hr => {
-      const total = orders
-        .filter(ord => {
-          const date = new Date(ord.created_at);
-          return date.getHours() === hr && ord.status === 'COMPLETED';
-        })
-        .reduce((sum, ord) => sum + ord.total_minor, 0);
+      const total = hourlyReport?.hourly.find(h => h.hour === hr)?.revenue_minor || 0;
       return { hour: hr, revenue: total / 100 };
     });
     return hourlyRevenue;
   };
 
   const getOrderTypeData = () => {
-    const takeaway = orders.filter(o => o.order_type === 'takeaway').length;
-    const dineIn = orders.filter(o => o.order_type === 'dine_in').length;
+    const takeaway = hourlyReport?.order_types?.takeaway || 0;
+    const dineIn = hourlyReport?.order_types?.dine_in || 0;
     const total = takeaway + dineIn || 1;
     return {
       takeaway,
@@ -452,55 +529,406 @@ export default function App() {
     }
   };
 
-  const handleReceivePO = async (poId: string) => {
+  const openReceivePO = (po: any) => {
+    const qtys: Record<string, string> = {};
+    for (const line of po.lines || []) {
+      qtys[line.id] = String(Math.max(0, (line.qty_ordered || 0) - (line.qty_received || 0)));
+    }
+    setReceiveQtys(qtys);
+    setReceivingPO(po);
+  };
+
+  const handleReceivePOSubmit = async () => {
+    if (!receivingPO) return;
+    const lines = (receivingPO.lines || []).map((line: any) => ({
+      line_id: line.id,
+      qty_received: parseFloat(receiveQtys[line.id] || '0') || 0,
+    }));
+    if (lines.some((l: any) => l.qty_received < 0)) {
+      alert('Quantities cannot be negative.');
+      return;
+    }
+    if (!lines.some((l: any) => l.qty_received > 0)) {
+      alert('Enter a quantity for at least one line.');
+      return;
+    }
     try {
-      const res = await fetch(`${API_BASE}/inventory/purchase-orders/${poId}/receive`, {
+      const res = await fetch(`${API_BASE}/inventory/purchase-orders/${receivingPO.id}/receive`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ lines })
       });
+      const data = await res.json();
       if (res.ok) {
-        alert('PO received! Stocks automatically updated.');
+        alert(data.purchase_order?.status === 'partially_received'
+          ? 'Partial delivery received. Stocks updated.'
+          : 'PO received! Stocks automatically updated.');
+        setReceivingPO(null);
         fetchPurchaseOrders();
       } else {
-        const data = await res.json();
         alert(data.error?.message || 'Failed to receive PO.');
       }
     } catch (err) {
       console.error(err);
+      alert('Connection error.');
     }
   };
 
+  const handleCancelPO = async (poId: string) => {
+    if (!confirm('Are you sure you want to cancel this purchase order?')) return;
+    try {
+      const res = await fetch(`${API_BASE}/inventory/purchase-orders/${poId}/cancel`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Purchase order cancelled.');
+        fetchPurchaseOrders();
+      } else {
+        alert(data.error?.message || 'Failed to cancel PO.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  // Recipe cost = sum(qty x ingredient standard unit cost in cents), returned in dollars.
   const calculateItemCost = (recipes: any[]) => {
     if (!recipes || recipes.length === 0) return 0;
     let costCents = 0;
     for (const line of recipes) {
-      const name = line.ingredient?.name || '';
-      let unitCost = 1; // default 1 cent per unit
-      if (name.includes('Beans')) unitCost = 2;
-      if (name.includes('Milk')) unitCost = 0.2;
-      if (name.includes('Matcha')) unitCost = 10;
-      if (name.includes('Croissant')) unitCost = 100;
-      if (name.includes('Muffin')) unitCost = 80;
-      if (name.includes('Turkey')) unitCost = 50;
-      if (name.includes('Bread')) unitCost = 60;
-      
-      costCents += Math.round(line.qty * unitCost);
+      costCents += (line.qty || 0) * (line.ingredient?.unit_cost_minor || 0);
     }
-    return costCents / 100;
+    return Math.round(costCents) / 100;
   };
 
   const fetchMenu = async () => {
     try {
-      const res = await fetch(`${API_BASE}/menu?include_archived=true`);
+      const res = await fetch(`${API_BASE}/menu?include_archived=true&include_unavailable=true&branchId=${selectedBranchId}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
       const data = await res.json();
       if (res.ok) {
         setCategories(data.categories || []);
+        const drafts: Record<string, string> = {};
+        for (const cat of data.categories || []) {
+          for (const item of cat.items || []) {
+            drafts[item.id] = item.price_override_minor != null ? (item.price_override_minor / 100).toFixed(2) : '';
+          }
+        }
+        setOverridePriceDrafts(drafts);
         if (data.categories?.length > 0 && !newItemCategoryId) {
           setNewItemCategoryId(data.categories[0].id);
         }
       }
     } catch (err) {
       console.error('Error fetching menu:', err);
+    }
+  };
+
+  const fetchModifierGroups = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/menu/modifier-groups`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setModifierGroups(data.groups || []);
+        if (data.groups?.length > 0 && !newModGroupId) setNewModGroupId(data.groups[0].id);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleAddCategorySubmit = async () => {
+    if (!newCategoryName.trim()) {
+      alert('Category name is required.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/menu/categories`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ name: newCategoryName.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Category created successfully!');
+        setNewCategoryName('');
+        if (data.category?.id) setNewItemCategoryId(data.category.id);
+        fetchMenu();
+      } else {
+        alert(data.error?.message || 'Failed to create category.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const openEditMenuItem = (item: any) => {
+    setEditingMenuItem(item);
+    setEditItemName(item.name);
+    setEditItemPrice(((item.company_price_minor ?? item.base_price_minor) / 100).toFixed(2));
+    setEditItemCategoryId(item.category_id);
+    setEditItemStation(MENU_STATIONS.includes(item.station) ? item.station : 'kitchen');
+    setEditItemModifiers(item.modifiers || []);
+    setNewModName('');
+    setNewModPrice('0.00');
+    setEditRecipeLines((item.recipes || []).map((r: any) => ({
+      ingredient_id: r.ingredient_id || r.ingredient?.id || '',
+      qty: String(r.qty),
+      label: r.ingredient ? `${r.ingredient.name} (${r.ingredient.unit})` : undefined,
+    })));
+    fetchModifierGroups();
+  };
+
+  const handleEditMenuItemSubmit = async () => {
+    if (!editingMenuItem) return;
+    if (!editItemName.trim()) {
+      alert('Menu item name is required.');
+      return;
+    }
+    const priceMinor = Math.round(parseFloat(editItemPrice) * 100);
+    if (isNaN(priceMinor) || priceMinor < 0) {
+      alert('Please enter a valid price.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/menu/items/${editingMenuItem.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: editItemName.trim(),
+          base_price_minor: priceMinor,
+          category_id: editItemCategoryId,
+          station: editItemStation,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Menu item updated!');
+        fetchMenu();
+      } else {
+        alert(data.error?.message || 'Failed to update menu item.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleAddModifierSubmit = async () => {
+    if (!editingMenuItem) return;
+    if (!newModGroupId || !newModName.trim()) {
+      alert('Modifier group and name are required.');
+      return;
+    }
+    const priceMinor = Math.round((parseFloat(newModPrice) || 0) * 100);
+    try {
+      const res = await fetch(`${API_BASE}/menu/items/${editingMenuItem.id}/modifiers`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ group_id: newModGroupId, name: newModName.trim(), price_delta_minor: priceMinor }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setEditItemModifiers([...editItemModifiers, data.modifier]);
+        setNewModName('');
+        setNewModPrice('0.00');
+        fetchMenu();
+      } else {
+        alert(data.error?.message || 'Failed to add modifier.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleDeleteModifier = async (modifierId: string) => {
+    if (!confirm('Are you sure you want to remove this modifier?')) return;
+    try {
+      const res = await fetch(`${API_BASE}/menu/modifiers/${modifierId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setEditItemModifiers(editItemModifiers.filter((m) => m.id !== modifierId));
+        fetchMenu();
+      } else {
+        alert(data.error?.message || 'Failed to remove modifier.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const handleSaveRecipe = async () => {
+    if (!editingMenuItem) return;
+    const lines = editRecipeLines
+      .filter((l) => l.ingredient_id)
+      .map((l) => ({ ingredient_id: l.ingredient_id, qty: parseFloat(l.qty) }));
+    if (lines.some((l) => isNaN(l.qty) || l.qty <= 0)) {
+      alert('Each recipe line needs a quantity greater than zero.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/menu/items/${editingMenuItem.id}/recipe`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ lines }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Recipe saved (new version created).');
+        fetchMenu();
+      } else {
+        alert(data.error?.message || 'Failed to save recipe.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const saveBranchOverride = async (itemId: string, body: { price_override_minor?: number | null; is_86d?: boolean }) => {
+    try {
+      const res = await fetch(`${API_BASE}/menu/items/${itemId}/override`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ branch_id: selectedBranchId, ...body }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        fetchMenu();
+        return true;
+      }
+      alert(data.error?.message || 'Failed to update branch override.');
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+    return false;
+  };
+
+  const handleSaveOverridePrice = async (itemId: string) => {
+    const raw = (overridePriceDrafts[itemId] || '').trim();
+    let priceMinor: number | null = null;
+    if (raw !== '') {
+      priceMinor = Math.round(parseFloat(raw) * 100);
+      if (isNaN(priceMinor) || priceMinor < 0) {
+        alert('Please enter a valid local price (leave blank to use the company price).');
+        return;
+      }
+    }
+    if (await saveBranchOverride(itemId, { price_override_minor: priceMinor })) {
+      alert(priceMinor === null ? 'Local price cleared. Company price applies.' : 'Local price saved.');
+    }
+  };
+
+  const handleToggle86 = (item: any) => {
+    saveBranchOverride(item.id, { is_86d: !item.is_86d });
+  };
+
+  const openEditIngredient = (ing: Ingredient) => {
+    setEditingIngredient(ing);
+    setEditIngUnitCost(String(ing.unit_cost_minor ?? 0));
+    setEditIngReorderPoint(String(ing.reorder_point));
+  };
+
+  const handleEditIngredientSubmit = async () => {
+    if (!editingIngredient) return;
+    const unitCost = parseFloat(editIngUnitCost);
+    const reorderPoint = parseFloat(editIngReorderPoint);
+    if (isNaN(unitCost) || unitCost < 0 || isNaN(reorderPoint) || reorderPoint < 0) {
+      alert('Please enter valid non-negative numbers.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/inventory/ingredients/${editingIngredient.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ unit_cost_minor: unitCost, reorder_point: reorderPoint }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Ingredient updated successfully.');
+        setEditingIngredient(null);
+        fetchIngredients();
+      } else {
+        alert(data.error?.message || 'Failed to update ingredient.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
+    }
+  };
+
+  const openTransferIngredient = (ing: Ingredient) => {
+    const firstOther = branches.find((b) => b.id !== selectedBranchId);
+    setTransferToBranchId(firstOther?.id || '');
+    setTransferQty('');
+    setTransferringIngredient(ing);
+  };
+
+  const handleTransferSubmit = async () => {
+    if (!transferringIngredient) return;
+    const qty = parseFloat(transferQty);
+    if (!transferToBranchId) {
+      alert('Please select a destination location.');
+      return;
+    }
+    if (isNaN(qty) || qty <= 0) {
+      alert('Please enter a quantity greater than zero.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/inventory/transfers`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ ingredient_id: transferringIngredient.id, to_branch_id: transferToBranchId, qty }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert('Stock transferred successfully.');
+        setTransferringIngredient(null);
+        fetchIngredients();
+      } else {
+        alert(data.error?.message || 'Transfer failed.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Connection error.');
     }
   };
 
@@ -756,6 +1184,18 @@ export default function App() {
       });
       const data = await res.json();
       if (res.ok) setOrders(data.orders || []);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const fetchHourlyReport = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/reports/hourly?branchId=${selectedBranchId}`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok) setHourlyReport({ hourly: data.hourly || [], order_types: data.order_types || {} });
     } catch (err) {
       console.error(err);
     }
@@ -1075,7 +1515,7 @@ export default function App() {
             >
               Audit Logs
             </Button>
-            {staffProfile?.role === 'admin' && (
+            {(staffProfile?.role === 'admin' || canOverrideMenu) && (
               <Button
                 onClick={() => setActiveTab('menu')}
                 variant={activeTab === 'menu' ? 'accent' : 'neutral'}
@@ -1151,6 +1591,54 @@ export default function App() {
             >
               Employees
             </Button>
+            {(staffProfile?.permissions || []).includes('reporting:view_financial') && (
+              <Button
+                onClick={() => setActiveTab('sales_report')}
+                variant={activeTab === 'sales_report' ? 'accent' : 'neutral'}
+                style={{
+                  justifyContent: 'flex-start',
+                  padding: '12px 16px',
+                  borderRadius: '12px',
+                  fontSize: '15px',
+                  borderLeft: activeTab === 'sales_report' ? '4px solid #FFFFFF' : '4px solid transparent',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                Sales Report
+              </Button>
+            )}
+            {((staffProfile?.permissions || []).includes('table:manage') || (staffProfile?.permissions || []).includes('reservation:manage')) && (
+              <Button
+                onClick={() => setActiveTab('tables')}
+                variant={activeTab === 'tables' ? 'accent' : 'neutral'}
+                style={{
+                  justifyContent: 'flex-start',
+                  padding: '12px 16px',
+                  borderRadius: '12px',
+                  fontSize: '15px',
+                  borderLeft: activeTab === 'tables' ? '4px solid #FFFFFF' : '4px solid transparent',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                Tables & Reservations
+              </Button>
+            )}
+            {(staffProfile?.permissions || []).includes('customer:read') && (
+              <Button
+                onClick={() => setActiveTab('customers')}
+                variant={activeTab === 'customers' ? 'accent' : 'neutral'}
+                style={{
+                  justifyContent: 'flex-start',
+                  padding: '12px 16px',
+                  borderRadius: '12px',
+                  fontSize: '15px',
+                  borderLeft: activeTab === 'customers' ? '4px solid #FFFFFF' : '4px solid transparent',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                Customers
+              </Button>
+            )}
           </nav>
         </div>
 
@@ -1174,7 +1662,7 @@ export default function App() {
           backgroundColor: 'var(--surface-raised)'
         }}>
           <h1 style={{ fontSize: '22px', fontWeight: 700, color: 'var(--text-primary)', textTransform: 'capitalize' }}>
-            {activeTab === 'cogs' ? 'Cost of Goods Sold (COGS)' : activeTab === 'menu' ? 'Menu Options Management' : activeTab + ' panel'}
+            {activeTab === 'cogs' ? 'Cost of Goods Sold (COGS)' : activeTab === 'menu' ? 'Menu Options Management' : activeTab === 'sales_report' ? 'Sales Report (Z-Report)' : activeTab === 'tables' ? 'Tables & Reservations' : activeTab === 'customers' ? 'Customers & Loyalty' : activeTab + ' panel'}
           </h1>
 
           {/* Branch Selector for Admin */}
@@ -1209,6 +1697,10 @@ export default function App() {
         {/* View Scroll Area */}
         <div style={{ flex: 1, overflowY: 'auto', padding: '24px' }}>
           {/* TAB 1: FINANCIAL KEY STATS */}
+          {activeTab === 'sales_report' && token && <SalesReportTab apiBase={API_BASE} token={token!} selectedBranchId={selectedBranchId} branches={branches} permissions={staffProfile?.permissions || []} />}
+          {activeTab === 'tables' && token && <TablesTab apiBase={API_BASE} token={token!} selectedBranchId={selectedBranchId} branches={branches} permissions={staffProfile?.permissions || []} />}
+          {activeTab === 'customers' && token && <CustomersTab apiBase={API_BASE} token={token!} selectedBranchId={selectedBranchId} branches={branches} permissions={staffProfile?.permissions || []} />}
+
           {activeTab === 'analytics' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '24px' }}>
@@ -1357,12 +1849,32 @@ export default function App() {
                             )}
                           </td>
                           <td>
-                            <Button
-                              onClick={() => setIsAdjustingStock(ing)}
-                              style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
-                            >
-                              Adjust Stock
-                            </Button>
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                              <Button
+                                onClick={() => setIsAdjustingStock(ing)}
+                                style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                              >
+                                Adjust Stock
+                              </Button>
+                              {hasPermission('inventory:adjust') && (
+                                <Button
+                                  onClick={() => openEditIngredient(ing)}
+                                  variant="neutral"
+                                  style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                >
+                                  Edit
+                                </Button>
+                              )}
+                              {hasPermission('inventory:transfer') && branches.length > 1 && (
+                                <Button
+                                  onClick={() => openTransferIngredient(ing)}
+                                  variant="neutral"
+                                  style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                >
+                                  Transfer
+                                </Button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1455,8 +1967,21 @@ export default function App() {
             <Card style={{ padding: '24px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Menu Options Management</h3>
-                <div style={{ display: 'flex', gap: '12px' }}>
-                  <Button onClick={() => setIsAddingMenuItem(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Add Menu Item</Button>
+                <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                  {canEditMenu && (
+                    <>
+                      <div style={{ width: '180px' }}>
+                        <Input
+                          value={newCategoryName}
+                          onChange={(e) => setNewCategoryName(e.target.value)}
+                          placeholder="New category name"
+                          style={{ height: '34px', fontSize: '13px' }}
+                        />
+                      </div>
+                      <Button onClick={handleAddCategorySubmit} style={{ padding: '6px 12px', fontSize: '13px' }}>New Category</Button>
+                      <Button onClick={() => setIsAddingMenuItem(true)} variant="accent" style={{ padding: '6px 12px', fontSize: '13px' }}>Add Menu Item</Button>
+                    </>
+                  )}
                   <Button onClick={fetchMenu} style={{ padding: '6px 12px', fontSize: '13px' }}>Refresh</Button>
                 </div>
               </div>
@@ -1470,6 +1995,7 @@ export default function App() {
                       <th>Ingredient Cost ($)</th>
                       <th>Margin (%)</th>
                       <th>Station</th>
+                      {canOverrideMenu && <th>Branch Price / 86'd</th>}
                       <th>Actions</th>
                     </tr>
                   </thead>
@@ -1477,7 +2003,8 @@ export default function App() {
                     {categories.flatMap((cat) =>
                       cat.items.map((item: any) => {
                         const itemCost = calculateItemCost(item.recipes || []);
-                        const price = item.base_price_minor / 100;
+                        // Company-wide price (GET /menu applies the branch override to base_price_minor).
+                        const price = (item.company_price_minor ?? item.base_price_minor) / 100;
                         const marginPercent = price > 0 ? Math.round(((price - itemCost) / price) * 100) : 0;
                         return (
                           <tr key={item.id} style={{ borderBottom: '1px solid var(--shadow-dark)', height: '48px', color: 'var(--text-primary)', opacity: item.is_active ? 1 : 0.6 }}>
@@ -1506,24 +2033,67 @@ export default function App() {
                               )}
                             </td>
                             <td style={{ textTransform: 'capitalize' }}>{item.station}</td>
+                            {canOverrideMenu && (
+                              <td>
+                                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                                  <div style={{ width: '84px' }}>
+                                    <Input
+                                      type="number"
+                                      step="0.01"
+                                      value={overridePriceDrafts[item.id] ?? ''}
+                                      onChange={(e) => setOverridePriceDrafts({ ...overridePriceDrafts, [item.id]: e.target.value })}
+                                      placeholder={price.toFixed(2)}
+                                      title="Local price for this location (blank = company price)"
+                                      style={{ height: '32px', fontSize: '13px' }}
+                                    />
+                                  </div>
+                                  <Button
+                                    onClick={() => handleSaveOverridePrice(item.id)}
+                                    variant="neutral"
+                                    style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                  >
+                                    Set
+                                  </Button>
+                                  <Button
+                                    onClick={() => handleToggle86(item)}
+                                    variant={item.is_86d ? 'destructive' : 'neutral'}
+                                    title={item.is_86d ? 'Unavailable at this location. Click to make available.' : 'Mark as unavailable (86) at this location.'}
+                                    style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                  >
+                                    {item.is_86d ? "86'd" : '86'}
+                                  </Button>
+                                </div>
+                              </td>
+                            )}
                             <td>
-                              {item.is_active ? (
-                                <Button
-                                  onClick={() => handleArchiveMenuItem(item.id)}
-                                  variant="destructive"
-                                  style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
-                                >
-                                  Archive Item
-                                </Button>
-                              ) : (
-                                <Button
-                                  onClick={() => handleRestoreMenuItem(item.id)}
-                                  variant="accent"
-                                  style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
-                                >
-                                  Restore Item
-                                </Button>
-                              )}
+                              <div style={{ display: 'flex', gap: '8px' }}>
+                                {canEditMenu && (
+                                  <Button
+                                    onClick={() => openEditMenuItem(item)}
+                                    variant="neutral"
+                                    style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                  >
+                                    Edit
+                                  </Button>
+                                )}
+                                {canEditMenu && (item.is_active ? (
+                                  <Button
+                                    onClick={() => handleArchiveMenuItem(item.id)}
+                                    variant="destructive"
+                                    style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                  >
+                                    Archive Item
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    onClick={() => handleRestoreMenuItem(item.id)}
+                                    variant="accent"
+                                    style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                  >
+                                    Restore Item
+                                  </Button>
+                                ))}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1759,14 +2329,21 @@ export default function App() {
                               <td style={{ fontWeight: 600 }}>{po.supplier?.name || 'Supplier'}</td>
                               <td>
                                 <Badge
-                                  type={po.status === 'received' ? 'success' : po.status === 'ordered' ? 'warning' : 'info'}
+                                  type={po.status === 'received' ? 'success' : po.status === 'ordered' || po.status === 'partially_received' ? 'warning' : po.status === 'cancelled' ? 'error' : 'info'}
                                   label={po.status}
                                   style={{ fontSize: '11px', padding: '3px 8px' }}
                                 />
                               </td>
                               <td style={{ fontSize: '13px', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{itemsSummary}</td>
                               <td style={{ fontSize: '13px' }}>
-                                {po.status === 'received' ? '100% Received' : '0% Pending Intake'}
+                                {(() => {
+                                  if (po.status === 'received') return '100% Received';
+                                  if (po.status === 'cancelled') return 'Cancelled';
+                                  const ordered = po.lines.reduce((sum: number, l: any) => sum + (l.qty_ordered || 0), 0);
+                                  const received = po.lines.reduce((sum: number, l: any) => sum + Math.min(l.qty_received || 0, l.qty_ordered || 0), 0);
+                                  const pct = ordered > 0 ? Math.round((received / ordered) * 100) : 0;
+                                  return pct > 0 ? `${pct}% Received` : '0% Pending Intake';
+                                })()}
                               </td>
                               <td>
                                 <div style={{ display: 'flex', gap: '8px' }}>
@@ -1779,13 +2356,22 @@ export default function App() {
                                       Submit Order
                                     </Button>
                                   )}
-                                  {po.status === 'ordered' && (
+                                  {(po.status === 'ordered' || po.status === 'partially_received') && (
                                     <Button
-                                      onClick={() => handleReceivePO(po.id)}
+                                      onClick={() => openReceivePO(po)}
                                       variant="accent"
                                       style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px', background: 'linear-gradient(135deg, #589A74, #3E6E52)', border: 'none' }}
                                     >
                                       Receive Intake
+                                    </Button>
+                                  )}
+                                  {(po.status === 'draft' || po.status === 'ordered') && (
+                                    <Button
+                                      onClick={() => handleCancelPO(po.id)}
+                                      variant="destructive"
+                                      style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}
+                                    >
+                                      Cancel
                                     </Button>
                                   )}
                                 </div>
@@ -1965,7 +2551,7 @@ export default function App() {
                 outline: 'none'
               }}
             >
-              {['espresso', 'kitchen', 'bar'].map(s => (
+              {MENU_STATIONS.map(s => (
                 <option key={s} value={s}>{s}</option>
               ))}
             </select>
@@ -2443,6 +3029,265 @@ export default function App() {
 
           <Button variant="accent" onClick={handleEditStaffSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Save Changes
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Edit Menu Item Modal (details, modifiers, recipe) */}
+      <Modal
+        isOpen={!!editingMenuItem}
+        onClose={() => setEditingMenuItem(null)}
+        title={`Edit ${editingMenuItem?.name || 'Menu Item'}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0', minWidth: '440px' }}>
+          <Card style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <h4 style={{ fontSize: '14px', fontWeight: 700, margin: 0 }}>Item Details</h4>
+            <Input
+              label="Item Name"
+              type="text"
+              value={editItemName}
+              onChange={(e) => setEditItemName(e.target.value)}
+              placeholder="e.g. Decaf Latte"
+            />
+            <Input
+              label="Base Price ($)"
+              type="number"
+              value={editItemPrice}
+              onChange={(e) => setEditItemPrice(e.target.value)}
+              placeholder="e.g. 4.50"
+              step="0.01"
+            />
+            <div>
+              <label style={modalLabelStyle}>Category</label>
+              <select value={editItemCategoryId} onChange={(e) => setEditItemCategoryId(e.target.value)} style={modalSelectStyle}>
+                {categories.map(cat => (
+                  <option key={cat.id} value={cat.id}>{cat.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label style={modalLabelStyle}>Preparation Station</label>
+              <select value={editItemStation} onChange={(e) => setEditItemStation(e.target.value)} style={modalSelectStyle}>
+                {MENU_STATIONS.map(s => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+            <Button variant="accent" onClick={handleEditMenuItemSubmit} style={{ height: '40px', fontWeight: 700 }}>
+              Save Item Details
+            </Button>
+          </Card>
+
+          <Card style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <h4 style={{ fontSize: '14px', fontWeight: 700, margin: 0 }}>Modifiers</h4>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '160px', overflowY: 'auto' }}>
+              {editItemModifiers.length === 0 ? (
+                <div style={{ fontSize: '13px', color: 'var(--text-secondary)', textAlign: 'center' }}>No modifiers for this item.</div>
+              ) : (
+                editItemModifiers.map((m) => (
+                  <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 14px', backgroundColor: 'var(--bg-base)', borderRadius: '10px' }}>
+                    <span style={{ fontWeight: 700, fontSize: '14px' }}>
+                      {m.name}{' '}
+                      <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 500 }}>
+                        {m.group?.name || 'Group'} · +${((m.price_delta_minor || 0) / 100).toFixed(2)}
+                      </span>
+                    </span>
+                    <Button
+                      onClick={() => handleDeleteModifier(m.id)}
+                      variant="destructive"
+                      style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '8px' }}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                ))
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <select value={newModGroupId} onChange={(e) => setNewModGroupId(e.target.value)} style={{ ...compactSelectStyle, flex: 1.4 }}>
+                <option value="">-- Group --</option>
+                {modifierGroups.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </select>
+              <div style={{ flex: 1.6 }}>
+                <Input
+                  value={newModName}
+                  onChange={(e) => setNewModName(e.target.value)}
+                  placeholder="Name"
+                  style={{ height: '38px' }}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <Input
+                  type="number"
+                  step="0.01"
+                  value={newModPrice}
+                  onChange={(e) => setNewModPrice(e.target.value)}
+                  placeholder="+$"
+                  style={{ height: '38px' }}
+                />
+              </div>
+              <Button onClick={handleAddModifierSubmit} style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '8px' }}>+ Add</Button>
+            </div>
+          </Card>
+
+          <Card style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600, fontSize: '13px', color: 'var(--text-secondary)' }}>
+              <h4 style={{ fontSize: '14px', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Recipe</h4>
+              <Button onClick={() => setEditRecipeLines([...editRecipeLines, { ingredient_id: '', qty: '' }])} style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '8px' }}>+ Add Row</Button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '180px', overflowY: 'auto' }}>
+              {editRecipeLines.length === 0 && (
+                <div style={{ fontSize: '13px', color: 'var(--text-secondary)', textAlign: 'center' }}>No recipe lines.</div>
+              )}
+              {editRecipeLines.map((line, idx) => {
+                const inBranch = ingredients.some((ing) => ing.id === line.ingredient_id);
+                return (
+                  <div key={idx} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                    <select
+                      value={line.ingredient_id}
+                      onChange={(e) => {
+                        const updated = [...editRecipeLines];
+                        updated[idx] = { ...updated[idx], ingredient_id: e.target.value };
+                        setEditRecipeLines(updated);
+                      }}
+                      style={{ ...compactSelectStyle, flex: 2 }}
+                    >
+                      <option value="">-- Select Ingredient --</option>
+                      {line.ingredient_id && !inBranch && (
+                        <option value={line.ingredient_id}>{line.label || 'Current ingredient'}</option>
+                      )}
+                      {ingredients.map((ing) => (
+                        <option key={ing.id} value={ing.id}>{ing.name} ({ing.unit})</option>
+                      ))}
+                    </select>
+                    <div style={{ flex: 1 }}>
+                      <Input
+                        type="number"
+                        value={line.qty}
+                        onChange={(e) => {
+                          const updated = [...editRecipeLines];
+                          updated[idx] = { ...updated[idx], qty: e.target.value };
+                          setEditRecipeLines(updated);
+                        }}
+                        placeholder="Qty"
+                        style={{ height: '38px' }}
+                      />
+                    </div>
+                    <Button
+                      onClick={() => setEditRecipeLines(editRecipeLines.filter((_, i) => i !== idx))}
+                      variant="destructive"
+                      style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '8px' }}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+            <Button variant="accent" onClick={handleSaveRecipe} style={{ height: '40px', fontWeight: 700 }}>
+              Save Recipe
+            </Button>
+          </Card>
+        </div>
+      </Modal>
+
+      {/* Edit Ingredient Settings Modal */}
+      <Modal
+        isOpen={!!editingIngredient}
+        onClose={() => setEditingIngredient(null)}
+        title={`Edit ${editingIngredient?.name || 'Ingredient'}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <Input
+            label={`Standard Unit Cost (cents per ${editingIngredient?.unit || 'unit'})`}
+            type="number"
+            step="0.01"
+            value={editIngUnitCost}
+            onChange={(e) => setEditIngUnitCost(e.target.value)}
+            placeholder="e.g. 2"
+          />
+          <Input
+            label="Reorder Point (Threshold)"
+            type="number"
+            value={editIngReorderPoint}
+            onChange={(e) => setEditIngReorderPoint(e.target.value)}
+            placeholder="e.g. 100"
+          />
+          <Button variant="accent" onClick={handleEditIngredientSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Save Changes
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Transfer Stock Modal */}
+      <Modal
+        isOpen={!!transferringIngredient}
+        onClose={() => setTransferringIngredient(null)}
+        title={`Transfer ${transferringIngredient?.name || 'Stock'}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0' }}>
+          <div style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 600 }}>
+            Available: {transferringIngredient?.current_stock_qty} {transferringIngredient?.unit}
+          </div>
+          <div>
+            <label style={modalLabelStyle}>Destination Location</label>
+            <select value={transferToBranchId} onChange={(e) => setTransferToBranchId(e.target.value)} style={modalSelectStyle}>
+              <option value="">-- Choose Location --</option>
+              {branches.filter((b) => b.id !== selectedBranchId).map((b) => (
+                <option key={b.id} value={b.id}>{b.name}</option>
+              ))}
+            </select>
+          </div>
+          <Input
+            label={`Quantity (${transferringIngredient?.unit || ''})`}
+            type="number"
+            value={transferQty}
+            onChange={(e) => setTransferQty(e.target.value)}
+            placeholder="e.g. 500"
+          />
+          <Button variant="accent" onClick={handleTransferSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Transfer Stock
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Receive Purchase Order Modal */}
+      <Modal
+        isOpen={!!receivingPO}
+        onClose={() => setReceivingPO(null)}
+        title={`Receive PO ${receivingPO ? receivingPO.id.slice(0, 8).toUpperCase() : ''}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '8px 0', minWidth: '420px' }}>
+          <div style={{ display: 'flex', gap: '8px', fontWeight: 600, fontSize: '13px', color: 'var(--text-secondary)' }}>
+            <span style={{ flex: 2 }}>Item</span>
+            <span style={{ flex: 1 }}>Outstanding</span>
+            <span style={{ flex: 1 }}>Receive Now</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '240px', overflowY: 'auto' }}>
+            {(receivingPO?.lines || []).map((line: any) => {
+              const outstanding = Math.max(0, (line.qty_ordered || 0) - (line.qty_received || 0));
+              return (
+                <div key={line.id} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <span style={{ flex: 2, fontWeight: 700, fontSize: '14px' }}>{line.ingredient?.name || 'Item'}</span>
+                  <span style={{ flex: 1, fontSize: '13px' }}>{outstanding}{line.ingredient?.unit || ''}</span>
+                  <div style={{ flex: 1 }}>
+                    <Input
+                      type="number"
+                      value={receiveQtys[line.id] ?? ''}
+                      onChange={(e) => setReceiveQtys({ ...receiveQtys, [line.id]: e.target.value })}
+                      disabled={outstanding <= 0}
+                      placeholder="Qty"
+                      style={{ height: '38px' }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <Button variant="accent" onClick={handleReceivePOSubmit} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
+            Confirm Intake
           </Button>
         </div>
       </Modal>

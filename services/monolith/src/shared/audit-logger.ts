@@ -18,9 +18,9 @@ export async function writeAuditLog({
   before,
   after,
   reason,
-}: AuditLogOptions): Promise<void> {
+}: AuditLogOptions, client: { auditLog: typeof prisma.auditLog } = prisma): Promise<void> {
   try {
-    await prisma.auditLog.create({
+    await client.auditLog.create({
       data: {
         actor_id: actorId,
         action,
@@ -31,7 +31,6 @@ export async function writeAuditLog({
         reason,
       },
     });
-    console.log(`[AuditLog] Logged action "${action}" on ${entityType} (${entityId}) by Staff ${actorId}`);
   } catch (err) {
     console.error('[AuditLog] Failed to write audit log:', err);
   }

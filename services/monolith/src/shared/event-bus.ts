@@ -7,7 +7,7 @@ class EventBus {
   publish(event: string, payload: any): void {
     setImmediate(() => {
       try {
-        console.log(`[EventBus] Publishing event "${event}":`, JSON.stringify(payload, null, 2));
+        if (process.env.LOG_EVENTS === 'true') console.log(`[EventBus] ${event}`);
         this.emitter.emit(event, payload);
       } catch (err) {
         console.error(`[EventBus] Error in publisher for "${event}":`, err);

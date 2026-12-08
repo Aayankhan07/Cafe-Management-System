@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Button,
   Input,
@@ -8,9 +8,54 @@ import {
   Keypad,
   Modal
 } from '@cafeos/design-system';
+import { API_BASE, WS_BASE, apiRequest, errorMessage, newIdempotencyKey } from './api';
 
-const API_BASE = 'http://localhost:4000/api';
-const WS_BASE = 'ws://localhost:4000';
+interface Modifier {
+  id: string;
+  name: string;
+  price_delta_minor: number;
+  group?: { name: string; min_select?: number; max_select?: number } | null;
+}
+
+interface ModifierSections {
+  size: Modifier[] | null;
+  milk: Modifier[] | null;
+}
+
+// Build the Size / Milk sections from the item's DB modifiers. Groups are matched by name
+// ("Size", "Milk Option"), falling back to any group whose name mentions size / milk.
+const getModifierSections = (item: MenuItem | null): ModifierSections => {
+  const groups = new Map<string, Modifier[]>();
+  for (const m of (item?.modifiers || []) as Modifier[]) {
+    const groupName = m.group?.name || 'Options';
+    if (!groups.has(groupName)) groups.set(groupName, []);
+    groups.get(groupName)!.push(m);
+  }
+  const find = (exact: string, word: string) => {
+    if (groups.has(exact)) return groups.get(exact)!;
+    for (const [name, mods] of groups) {
+      if (name.toLowerCase().includes(word)) return mods;
+    }
+    return null;
+  };
+  const size = find('Size', 'size');
+  const milk = find('Milk Option', 'milk');
+  return {
+    size: size && size.length > 0 ? size : null,
+    milk: milk && milk.length > 0 ? milk.filter((m) => m.name !== 'Whole Milk') : null,
+  };
+};
+
+const formatDelta = (delta: number) => (delta > 0 ? `(+$${(delta / 100).toFixed(2)})` : '');
+
+interface PaymentAttempt {
+  key: string;
+  orderId: string;
+  method: string;
+  amountMinor: number;
+}
+
+type ApprovalAction = { kind: 'void' | 'refund'; orderId: string } | null;
 
 interface Staff {
   id: string;
@@ -42,6 +87,7 @@ interface CartItem {
   selectedSize: string;
   selectedMilk: string;
   price_minor: number;
+  modifiers: { name: string }[];
 }
 
 export default function App() {
@@ -79,18 +125,102 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [historyOrders, setHistoryOrders] = useState<any[]>([]);
 
+  // Dine-in table step (inside the order type modal)
+  const [isChoosingTable, setIsChoosingTable] = useState(false);
+
+  // Checkout extras: customer (loyalty) and coupon
+  const [customerQuery, setCustomerQuery] = useState('');
+  const [customerResults, setCustomerResults] = useState<any[]>([]);
+  const [attachedCustomer, setAttachedCustomer] = useState<any | null>(null);
+  const [isNewCustomerOpen, setIsNewCustomerOpen] = useState(false);
+  const [newCustomerName, setNewCustomerName] = useState('');
+  const [newCustomerContact, setNewCustomerContact] = useState('');
+  const [couponCode, setCouponCode] = useState('');
+
+  // Manager approval (void / refund)
+  const [approvalAction, setApprovalAction] = useState<ApprovalAction>(null);
+  const [approvalReason, setApprovalReason] = useState('');
+  const [approvalPin, setApprovalPin] = useState('');
+
+  // Clock in / out
+  const [activeShift, setActiveShift] = useState<any | null>(null);
+
+  // One idempotency key per payment attempt; kept only while retrying the same attempt.
+  const paymentAttemptRef = useRef<PaymentAttempt | null>(null);
+
   // Live Sync & Alerts
   const [alerts, setAlerts] = useState<string[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
 
   // Fetch Menu, Tables, etc.
   useEffect(() => {
     if (currentStaff && authToken) {
       fetchData();
       fetchActiveTill(authToken);
-      connectWebSocket();
+      fetchActiveShift(authToken);
     }
   }, [currentStaff, authToken, activeTerminalId]);
+
+  // Live connection: exactly one socket per login token. Closed on lock / unmount / token change;
+  // reconnects only while still logged in.
+  useEffect(() => {
+    if (!authToken) return;
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const connect = () => {
+      if (cancelled) return;
+      const ws = new WebSocket(`${WS_BASE}/?token=${encodeURIComponent(authToken)}`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setWsConnected(true);
+        console.log('[WS] Connected to backend');
+      };
+
+      ws.onmessage = (event) => {
+        let payload: any;
+        try {
+          payload = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (payload.type === 'inventory.low_stock') {
+          const text = `LOW STOCK: ${payload.data.name} is running low (${payload.data.currentStock} remaining)`;
+          setAlerts((prev) => [text, ...prev].slice(0, 3));
+        } else if (payload.type === 'inventory.oversell_risk') {
+          const text = `OVERSELL RISK: ${payload.data.name} stock went negative (${payload.data.currentStock}!)`;
+          setAlerts((prev) => [text, ...prev].slice(0, 3));
+        }
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
+        setWsConnected(false);
+        if (!cancelled) {
+          // Retry connection after 5 seconds
+          reconnectTimer = setTimeout(connect, 5000);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) {
+        ws.onclose = null;
+        ws.onmessage = null;
+        ws.onopen = null;
+        ws.close();
+      }
+      setWsConnected(false);
+    };
+  }, [authToken]);
 
   useEffect(() => {
     if (currentStaff && authToken && tillSession) {
@@ -134,45 +264,71 @@ export default function App() {
 
   const fetchData = async () => {
     try {
-      const menuRes = await fetch(`${API_BASE}/menu`);
+      const menuRes = await fetch(`${API_BASE}/menu`, {
+        headers: { 'Authorization': `Bearer ${authToken}` },
+      });
       const menuData = await menuRes.json();
-      setCategories(menuData.categories || []);
-      if (menuData.categories?.length > 0) {
-        setSelectedCategory(menuData.categories[0]);
+      if (menuRes.ok) {
+        setCategories(menuData.categories || []);
+        if (menuData.categories?.length > 0) {
+          setSelectedCategory(menuData.categories[0]);
+        }
+      } else {
+        console.error('Error fetching menu:', menuData?.error?.message);
       }
 
-      const tableRes = await fetch(`${API_BASE}/tables`);
-      const tableData = await tableRes.json();
-      setTables(tableData.tables || []);
+      await fetchTables();
     } catch (err) {
       console.error('Error fetching data:', err);
     }
   };
 
-  const connectWebSocket = () => {
-    const ws = new WebSocket(WS_BASE);
-
-    ws.onopen = () => {
-      setWsConnected(true);
-      console.log('[WS] Connected to backend');
-    };
-
-    ws.onmessage = (event) => {
-      const payload = JSON.parse(event.data);
-      if (payload.type === 'inventory.low_stock') {
-        const text = `LOW STOCK: ${payload.data.name} is running low (${payload.data.currentStock} remaining)`;
-        setAlerts((prev) => [text, ...prev].slice(0, 3));
-      } else if (payload.type === 'inventory.oversell_risk') {
-        const text = `OVERSELL RISK: ${payload.data.name} stock went negative (${payload.data.currentStock}!)`;
-        setAlerts((prev) => [text, ...prev].slice(0, 3));
+  const fetchTables = async () => {
+    if (!authToken) return;
+    try {
+      const tableRes = await fetch(`${API_BASE}/tables`, {
+        headers: { 'Authorization': `Bearer ${authToken}` },
+      });
+      const tableData = await tableRes.json();
+      if (tableRes.ok) {
+        setTables(tableData.tables || []);
       }
-    };
+    } catch (err) {
+      console.error('Error fetching tables:', err);
+    }
+  };
 
-    ws.onclose = () => {
-      setWsConnected(false);
-      // Retry connection after 5 seconds
-      setTimeout(connectWebSocket, 5000);
-    };
+  const fetchActiveShift = async (tokenStr: string) => {
+    try {
+      const { ok, data } = await apiRequest(tokenStr, '/staff/shift/active');
+      if (ok) setActiveShift(data.shift ?? null);
+    } catch (err) {
+      console.error('Error fetching active shift:', err);
+    }
+  };
+
+  const handleClockInOut = async () => {
+    try {
+      const { ok, data } = activeShift
+        ? await apiRequest(authToken, '/staff/clock-out', { method: 'POST', body: {} })
+        : await apiRequest(authToken, '/staff/clock-in', { method: 'POST', body: { terminal_id: activeTerminalId } });
+      if (ok) {
+        if (activeShift) {
+          setActiveShift(null);
+          alert('Clocked out successfully.');
+        } else {
+          setActiveShift(data.shift);
+          alert('Clocked in successfully.');
+        }
+      } else {
+        if (data?.error?.code === 'ALREADY_CLOCKED_IN' || data?.error?.code === 'NOT_CLOCKED_IN') {
+          fetchActiveShift(authToken!);
+        }
+        alert(errorMessage(data, activeShift ? 'Failed to clock out.' : 'Failed to clock in.'));
+      }
+    } catch (err) {
+      alert('Connection error.');
+    }
   };
 
   // Auth Handler
@@ -282,19 +438,18 @@ export default function App() {
   // Cart operations
   const addToCartClick = (item: MenuItem) => {
     // If it has sizes or milk custom modifiers, open customizer modal
-    if (item.modifiers.length > 0) {
+    const sections = getModifierSections(item);
+    if (item.modifiers.length > 0 && (sections.size || sections.milk)) {
       setIsModifyingItem(item);
-      setModSize('Small');
+      setModSize(sections.size ? sections.size[0].name : 'Standard');
       setModMilk('Whole Milk');
     } else {
       setCart((prev) => {
-        const matchIndex = prev.findIndex((i) => i.menu_item.id === item.id);
+        const matchIndex = prev.findIndex((i) => i.menu_item.id === item.id && i.modifiers.length === 0);
         if (matchIndex > -1) {
-          const updated = [...prev];
-          updated[matchIndex].quantity += 1;
-          return updated;
+          return prev.map((line, i) => (i === matchIndex ? { ...line, quantity: line.quantity + 1 } : line));
         }
-        return [...prev, { menu_item: item, quantity: 1, selectedSize: 'Standard', selectedMilk: 'N/A', price_minor: item.base_price_minor }];
+        return [...prev, { menu_item: item, quantity: 1, selectedSize: 'Standard', selectedMilk: 'N/A', price_minor: item.base_price_minor, modifiers: [] }];
       });
     }
   };
@@ -302,25 +457,31 @@ export default function App() {
   const handleApplyModifiers = () => {
     if (!isModifyingItem) return;
 
+    const sections = getModifierSections(isModifyingItem);
     let price = isModifyingItem.base_price_minor;
-    const selectedMods = [];
+    const selectedMods: { name: string }[] = [];
 
-    // Calculate modifier price deltas
-    if (modSize === 'Medium') { price += 50; selectedMods.push({ name: 'Medium', price_delta_minor: 50 }); }
-    if (modSize === 'Large') { price += 100; selectedMods.push({ name: 'Large', price_delta_minor: 100 }); }
-    if (modSize === 'Small') { selectedMods.push({ name: 'Small', price_delta_minor: 0 }); }
-
-    if (modMilk === 'Oat Milk') { price += 75; selectedMods.push({ name: 'Oat Milk', price_delta_minor: 75 }); }
-    if (modMilk === 'Almond Milk') { price += 75; selectedMods.push({ name: 'Almond Milk', price_delta_minor: 75 }); }
+    // Modifier price deltas come from the DB (the server recomputes them anyway)
+    const sizeMod = sections.size?.find((m) => m.name === modSize);
+    if (sizeMod) {
+      price += sizeMod.price_delta_minor;
+      selectedMods.push({ name: sizeMod.name });
+    }
+    const milkMod = modMilk !== 'Whole Milk' ? sections.milk?.find((m) => m.name === modMilk) : undefined;
+    if (milkMod) {
+      price += milkMod.price_delta_minor;
+      selectedMods.push({ name: milkMod.name });
+    }
 
     setCart((prev) => [
       ...prev,
       {
         menu_item: isModifyingItem,
         quantity: 1,
-        selectedSize: modSize,
-        selectedMilk: modMilk,
+        selectedSize: sizeMod ? sizeMod.name : 'Standard',
+        selectedMilk: sections.milk ? (milkMod ? milkMod.name : 'Whole Milk') : 'N/A',
         price_minor: price,
+        modifiers: selectedMods,
       },
     ]);
 
@@ -328,14 +489,11 @@ export default function App() {
   };
 
   const updateCartQty = (index: number, delta: number) => {
-    setCart((prev) => {
-      const updated = [...prev];
-      updated[index].quantity += delta;
-      if (updated[index].quantity <= 0) {
-        updated.splice(index, 1);
-      }
-      return updated;
-    });
+    setCart((prev) =>
+      prev
+        .map((line, i) => (i === index ? { ...line, quantity: line.quantity + delta } : line))
+        .filter((line) => line.quantity > 0)
+    );
   };
 
   // Calculations
@@ -346,12 +504,32 @@ export default function App() {
   // Checkout process
   const handleStartCheckout = () => {
     if (cart.length === 0) return;
+    setIsChoosingTable(false);
     setIsOrderTypeModalOpen(true);
   };
 
-  const handleCreateOrderAndCheckout = async (type: 'dine_in' | 'takeaway') => {
-    setIsOrderTypeModalOpen(false);
+  const handleChooseDineIn = () => {
+    fetchTables();
+    setIsChoosingTable(true);
+  };
 
+  const resetCheckoutExtras = () => {
+    setCustomerQuery('');
+    setCustomerResults([]);
+    setAttachedCustomer(null);
+    setIsNewCustomerOpen(false);
+    setNewCustomerName('');
+    setNewCustomerContact('');
+    setCouponCode('');
+    paymentAttemptRef.current = null;
+  };
+
+  const handleCreateOrderAndCheckout = async (type: 'dine_in' | 'takeaway', tableId: string | null = null) => {
+    setIsOrderTypeModalOpen(false);
+    setIsChoosingTable(false);
+
+    let draftOrderId: string | null = null;
+    let placed = false;
     try {
       // 1. Create Draft Order
       const orderRes = await fetch(`${API_BASE}/orders`, {
@@ -361,7 +539,7 @@ export default function App() {
           'Authorization': `Bearer ${authToken}`
         },
         body: JSON.stringify({
-          table_id: null,
+          table_id: tableId,
           order_type: type,
           terminal_id: activeTerminalId,
         }),
@@ -370,13 +548,13 @@ export default function App() {
       if (!orderRes.ok) throw new Error(orderData.error?.message);
 
       const orderId = orderData.order.id;
+      draftOrderId = orderId;
       setActiveOrderId(orderId);
+      setSelectedTable(tableId ? tables.find((t) => t.id === tableId) ?? null : null);
 
       // 2. Add all items to order
       for (const item of cart) {
-        const modifiersList = [];
-        if (item.selectedSize !== 'Standard' && item.selectedSize !== 'N/A') modifiersList.push({ name: item.selectedSize, price_delta_minor: item.selectedSize === 'Large' ? 100 : item.selectedSize === 'Medium' ? 50 : 0 });
-        if (item.selectedMilk !== 'Whole Milk' && item.selectedMilk !== 'N/A') modifiersList.push({ name: item.selectedMilk, price_delta_minor: 75 });
+        const modifiersList = item.modifiers;
 
         const addRes = await fetch(`${API_BASE}/orders/${orderId}/items`, {
           method: 'POST',
@@ -404,20 +582,55 @@ export default function App() {
       });
       const placeData = await placeRes.json();
       if (!placeRes.ok) throw new Error(placeData.error?.message);
+      placed = true;
 
       // Open checkout modal
       setPaymentsApplied([]);
+      resetCheckoutExtras();
       setOrderTotalMinor(placeData.order.total_minor);
       setPaymentAmount((placeData.order.total_minor / 100).toString());
       setIsCheckoutOpen(true);
     } catch (err: any) {
+      // Release the half-built draft (and its table) before reporting the error.
+      if (draftOrderId && !placed) {
+        try {
+          await apiRequest(authToken, `/orders/${draftOrderId}/abandon`, { method: 'POST', body: {} });
+        } catch (abandonErr) {
+          console.error('Error abandoning draft order:', abandonErr);
+        }
+        setActiveOrderId(null);
+        setSelectedTable(null);
+        fetchTables();
+      }
       alert(`Checkout failed: ${err.message}`);
     }
+  };
+
+  const clearCheckoutState = () => {
+    setIsCheckoutOpen(false);
+    setCart([]);
+    setSelectedTable(null);
+    setActiveOrderId(null);
+    setOrderTotalMinor(0);
+    setPaymentsApplied([]);
+    resetCheckoutExtras();
   };
 
   const handleApplyPayment = async () => {
     if (!activeOrderId) return;
     const payAmtCents = Math.round(parseFloat(paymentAmount) * 100);
+    if (!Number.isFinite(payAmtCents) || payAmtCents < 1) {
+      alert('Enter a valid payment amount.');
+      return;
+    }
+
+    // Reuse the key only when retrying the very same attempt (after a network error / gateway timeout).
+    const prevAttempt = paymentAttemptRef.current;
+    const attempt: PaymentAttempt =
+      prevAttempt && prevAttempt.orderId === activeOrderId && prevAttempt.method === paymentMethod && prevAttempt.amountMinor === payAmtCents
+        ? prevAttempt
+        : { key: newIdempotencyKey(), orderId: activeOrderId, method: paymentMethod, amountMinor: payAmtCents };
+    paymentAttemptRef.current = attempt;
 
     try {
       const res = await fetch(`${API_BASE}/payments/${activeOrderId}/payments`, {
@@ -425,7 +638,7 @@ export default function App() {
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${authToken}`,
-          'Idempotency-Key': `idemp_${activeOrderId}_${Date.now()}`
+          'Idempotency-Key': attempt.key
         },
         body: JSON.stringify({
           method: paymentMethod,
@@ -433,41 +646,199 @@ export default function App() {
         }),
       });
 
-      const data = await res.json();
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+
       if (res.ok) {
-        setPaymentsApplied((prev) => [...prev, data.payment]);
+        paymentAttemptRef.current = null;
+        const payment = data.payment;
+        if (payment?.status && payment.status !== 'captured') {
+          // A replayed (cached) attempt that the processor had declined.
+          alert('Payment was declined by the card processor.');
+          return;
+        }
+        const alreadyListed = paymentsApplied.some((p) => p.id && p.id === payment.id);
+        const newApplied = alreadyListed ? paymentsApplied : [...paymentsApplied, payment];
+        setPaymentsApplied(newApplied);
 
-        // Recalculate remaining
-        const totalPaid = [...paymentsApplied, data.payment].reduce((sum, p) => sum + p.amount_minor, 0);
+        // Recalculate remaining from the applied amounts (cash change is not part of amount_minor)
+        const totalPaid = newApplied.reduce((sum, p) => sum + p.amount_minor, 0);
         const remainingCents = orderTotalMinor - totalPaid;
+        const changeMinor = data.change_minor ?? 0;
+        const changeText = changeMinor > 0 ? `\nChange due: $${(changeMinor / 100).toFixed(2)}` : '';
 
-        if (remainingCents <= 0) {
-          // Check order completion status
-          alert('Payment Successful! Order Completed.');
-          setIsCheckoutOpen(false);
-          setCart([]);
-          setSelectedTable(null);
-          setActiveOrderId(null);
-          setOrderTotalMinor(0);
+        if (remainingCents <= 0 || data.order_status === 'COMPLETED') {
+          const statusText = data.order_status === 'COMPLETED' ? 'Order Completed.' : 'Payment received — order sent to kitchen.';
+          alert(`Payment Successful! ${statusText}${changeText}`);
+          clearCheckoutState();
           fetchHistoryOrders();
+          fetchTables();
         } else {
+          if (changeText) alert(`Payment Successful!${changeText}`);
           setPaymentAmount((remainingCents / 100).toString());
         }
+      } else if (res.status === 504) {
+        // Outcome unknown: keep the same key so a retry cannot charge twice.
+        alert(`${errorMessage(data, 'Payment gateway timed out.')}\nPress Submit Payment again to retry this same payment.`);
       } else {
-        alert(data.error?.message || 'Payment failed.');
+        paymentAttemptRef.current = null;
+        alert(errorMessage(data, 'Payment failed.'));
       }
     } catch (err) {
       console.error(err);
+      // Network error: the payment may or may not have reached the server; retry reuses the same key.
+      alert('Connection error while submitting payment. Press Submit Payment again to retry this same payment.');
+    }
+  };
+
+  // Customer (loyalty)
+  const handleSearchCustomers = async () => {
+    const query = customerQuery.trim();
+    if (!query) return;
+    try {
+      const { ok, data } = await apiRequest(authToken, `/customers?query=${encodeURIComponent(query)}`);
+      if (ok) {
+        setCustomerResults(data.customers || []);
+        if ((data.customers || []).length === 0) alert('No customers found.');
+      } else {
+        alert(errorMessage(data, 'Customer search failed.'));
+      }
+    } catch (err) {
+      alert('Connection error.');
+    }
+  };
+
+  const handleAttachCustomer = async (customerId: string | null) => {
+    if (!activeOrderId) return;
+    try {
+      const { ok, data } = await apiRequest(authToken, `/orders/${activeOrderId}/customer`, {
+        method: 'POST',
+        body: { customer_id: customerId },
+      });
+      if (ok) {
+        setAttachedCustomer(data.order?.customer ?? null);
+        setCustomerResults([]);
+        setCustomerQuery('');
+      } else {
+        alert(errorMessage(data, 'Failed to attach customer.'));
+      }
+    } catch (err) {
+      alert('Connection error.');
+    }
+  };
+
+  const handleCreateCustomer = async () => {
+    const name = newCustomerName.trim();
+    const contact = newCustomerContact.trim();
+    if (!name || !contact) {
+      alert('Enter the customer name and phone.');
+      return;
+    }
+    try {
+      const { ok, data } = await apiRequest(authToken, '/customers', { method: 'POST', body: { name, contact } });
+      if (ok) {
+        setIsNewCustomerOpen(false);
+        setNewCustomerName('');
+        setNewCustomerContact('');
+        await handleAttachCustomer(data.customer.id);
+      } else if (data?.error?.code === 'CUSTOMER_EXISTS' && data.error.details?.customer_id) {
+        if (confirm(`${data.error.message}\nAttach the existing customer to this order?`)) {
+          setIsNewCustomerOpen(false);
+          await handleAttachCustomer(data.error.details.customer_id);
+        }
+      } else {
+        alert(errorMessage(data, 'Failed to create customer.'));
+      }
+    } catch (err) {
+      alert('Connection error.');
+    }
+  };
+
+  // Coupons (only before any payment is applied)
+  const handleApplyCoupon = async () => {
+    const code = couponCode.trim();
+    if (!activeOrderId || !code || paymentsApplied.length > 0) return;
+    try {
+      const { ok, data } = await apiRequest(authToken, `/orders/${activeOrderId}/coupons`, { method: 'POST', body: { code } });
+      if (ok && data.order) {
+        setOrderTotalMinor(data.order.total_minor);
+        setPaymentAmount((data.order.total_minor / 100).toString());
+        setCouponCode('');
+        paymentAttemptRef.current = null;
+        alert(`Coupon applied. New total: $${(data.order.total_minor / 100).toFixed(2)}`);
+      } else {
+        alert(errorMessage(data, 'Failed to apply coupon.'));
+      }
+    } catch (err) {
+      alert('Connection error.');
+    }
+  };
+
+  // Manager approval: void (open order) / refund (completed order)
+  const openApproval = (action: ApprovalAction) => {
+    setApprovalReason('');
+    setApprovalPin('');
+    setApprovalAction(action);
+  };
+
+  const closeApproval = () => {
+    setApprovalAction(null);
+    setApprovalReason('');
+    setApprovalPin('');
+  };
+
+  const handleSubmitApproval = async () => {
+    if (!approvalAction) return;
+    const reason = approvalReason.trim();
+    if (!reason) {
+      alert('Enter a reason.');
+      return;
+    }
+    if (approvalPin.length < 4) {
+      alert('Enter the manager PIN.');
+      return;
+    }
+    const { kind, orderId } = approvalAction;
+    const path = kind === 'void' ? `/orders/${orderId}/void` : `/payments/${orderId}/refund`;
+    try {
+      const { ok, data } = await apiRequest(authToken, path, {
+        method: 'POST',
+        body: { reason },
+        headers: { 'x-manager-pin': approvalPin },
+      });
+      if (ok) {
+        closeApproval();
+        if (kind === 'void') {
+          alert('Order voided.');
+          clearCheckoutState();
+          fetchTables();
+        } else {
+          alert(data?.fully_refunded === false ? 'Refund processed (partial).' : 'Refund processed.');
+          fetchHistoryOrders();
+        }
+      } else {
+        setApprovalPin('');
+        alert(errorMessage(data, kind === 'void' ? 'Failed to void order.' : 'Refund failed.'));
+      }
+    } catch (err) {
+      alert('Connection error.');
     }
   };
 
   const totalPaymentsAppliedSum = paymentsApplied.reduce((sum, p) => sum + p.amount_minor, 0);
   const remainingCheckoutBalance = orderTotalMinor - totalPaymentsAppliedSum;
+  const modifierSections = getModifierSections(isModifyingItem);
 
   // Lock terminal
   const lockScreen = () => {
     setCurrentStaff(null);
     setAuthToken(null);
+    setActiveShift(null);
+    paymentAttemptRef.current = null;
   };
 
   if (!currentStaff) {
@@ -507,7 +878,9 @@ export default function App() {
             onSubmit={handlePinSubmit}
           />
         </Card>
-        <span style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 500 }}>Dev PINs: Cashier [1234] | Manager [5678] | Admin [9999]</span>
+        {import.meta.env.DEV && (
+          <span style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 500 }}>Dev PINs: Cashier [1234] | Manager [5678] | Admin [9999]</span>
+        )}
       </div>
     );
   }
@@ -548,6 +921,7 @@ export default function App() {
           ) : (
             <Button variant="accent" onClick={handleOpenTill} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>Open Shift</Button>
           )}
+          <Button variant="neutral" onClick={handleClockInOut} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>{activeShift ? 'Clock Out' : 'Clock In'}</Button>
           <Button variant="neutral" onClick={lockScreen} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px' }}>Lock Screen</Button>
         </div>
       </header>
@@ -763,37 +1137,41 @@ export default function App() {
         title={`Customize ${isModifyingItem?.name}`}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', padding: '8px 0' }}>
-          <div>
-            <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Select Size</div>
-            <div style={{ display: 'flex', gap: '12px' }}>
-              {['Small', 'Medium', 'Large'].map((sz) => (
-                <Button
-                  key={sz}
-                  onClick={() => setModSize(sz)}
-                  variant={modSize === sz ? 'accent' : 'neutral'}
-                  style={{ flex: 1 }}
-                >
-                  {sz} {sz === 'Medium' ? '(+$0.50)' : sz === 'Large' ? '(+$1.00)' : ''}
-                </Button>
-              ))}
+          {modifierSections.size && (
+            <div>
+              <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Select Size</div>
+              <div style={{ display: 'flex', gap: '12px' }}>
+                {modifierSections.size.map((sz) => (
+                  <Button
+                    key={sz.id}
+                    onClick={() => setModSize(sz.name)}
+                    variant={modSize === sz.name ? 'accent' : 'neutral'}
+                    style={{ flex: 1 }}
+                  >
+                    {sz.name} {formatDelta(sz.price_delta_minor)}
+                  </Button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
-          <div>
-            <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Select Milk Option</div>
-            <div style={{ display: 'flex', gap: '12px', flexDirection: 'column' }}>
-              {['Whole Milk', 'Oat Milk', 'Almond Milk'].map((mlk) => (
-                <Button
-                  key={mlk}
-                  onClick={() => setModMilk(mlk)}
-                  variant={modMilk === mlk ? 'accent' : 'neutral'}
-                  style={{ textAlign: 'left', justifyContent: 'flex-start' }}
-                >
-                  {mlk} {mlk !== 'Whole Milk' ? '(+$0.75)' : ''}
-                </Button>
-              ))}
+          {modifierSections.milk && (
+            <div>
+              <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Select Milk Option</div>
+              <div style={{ display: 'flex', gap: '12px', flexDirection: 'column' }}>
+                {[{ id: 'whole-milk', name: 'Whole Milk', price_delta_minor: 0 }, ...modifierSections.milk].map((mlk) => (
+                  <Button
+                    key={mlk.id}
+                    onClick={() => setModMilk(mlk.name)}
+                    variant={modMilk === mlk.name ? 'accent' : 'neutral'}
+                    style={{ textAlign: 'left', justifyContent: 'flex-start' }}
+                  >
+                    {mlk.name} {formatDelta(mlk.price_delta_minor)}
+                  </Button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           <Button variant="accent" onClick={handleApplyModifiers} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Add to Bill
@@ -833,6 +1211,66 @@ export default function App() {
           </div>
 
           <div>
+            <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Customer</div>
+            {attachedCustomer ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 12px', background: 'var(--bg-base)', borderRadius: '8px' }}>
+                <span>{attachedCustomer.name} • {attachedCustomer.loyalty_account?.points_balance ?? 0} pts</span>
+                <Button variant="neutral" onClick={() => handleAttachCustomer(null)} style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}>Remove</Button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                  <Input
+                    placeholder="Phone or name"
+                    value={customerQuery}
+                    onChange={(e) => setCustomerQuery(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleSearchCustomers(); }}
+                  />
+                  <Button variant="neutral" onClick={handleSearchCustomers} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px', flexShrink: 0 }}>Search</Button>
+                  <Button variant="neutral" onClick={() => setIsNewCustomerOpen((v) => !v)} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px', flexShrink: 0 }}>New customer</Button>
+                </div>
+                {customerResults.length > 0 && (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    {customerResults.map((c) => (
+                      <Button key={c.id} variant="neutral" onClick={() => handleAttachCustomer(c.id)} style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '13px' }}>
+                        {c.name} ({c.loyalty_account?.points_balance ?? 0} pts)
+                      </Button>
+                    ))}
+                  </div>
+                )}
+                {isNewCustomerOpen && (
+                  <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                    <Input placeholder="Name" value={newCustomerName} onChange={(e) => setNewCustomerName(e.target.value)} />
+                    <Input placeholder="Phone" value={newCustomerContact} onChange={(e) => setNewCustomerContact(e.target.value)} />
+                    <Button variant="accent" onClick={handleCreateCustomer} style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px', flexShrink: 0 }}>Save</Button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Coupon</div>
+            <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+              <Input
+                placeholder="Coupon code"
+                value={couponCode}
+                disabled={paymentsApplied.length > 0}
+                onChange={(e) => setCouponCode(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') handleApplyCoupon(); }}
+              />
+              <Button
+                variant="neutral"
+                disabled={paymentsApplied.length > 0 || !couponCode.trim()}
+                onClick={handleApplyCoupon}
+                style={{ padding: '10px 18px', borderRadius: '12px', fontSize: '13px', flexShrink: 0 }}
+              >
+                Apply
+              </Button>
+            </div>
+          </div>
+
+          <div>
             <div style={{ fontWeight: 600, marginBottom: '8px', color: 'var(--text-primary)' }}>Payment Method</div>
             <div style={{ display: 'flex', gap: '12px' }}>
               {['cash', 'card', 'loyalty'].map((m) => (
@@ -858,31 +1296,74 @@ export default function App() {
           <Button variant="accent" onClick={handleApplyPayment} style={{ height: '48px', fontWeight: 700, marginTop: '8px' }}>
             Submit Payment
           </Button>
+
+          {paymentsApplied.length === 0 && activeOrderId && (
+            <Button variant="destructive" onClick={() => openApproval({ kind: 'void', orderId: activeOrderId })} style={{ height: '48px', fontWeight: 700 }}>
+              Void Order
+            </Button>
+          )}
         </div>
       </Modal>
 
       {/* Checkout Order Type Prompt Modal */}
       <Modal
         isOpen={isOrderTypeModalOpen}
-        onClose={() => setIsOrderTypeModalOpen(false)}
-        title="Dine-In or Takeout?"
+        onClose={() => { setIsOrderTypeModalOpen(false); setIsChoosingTable(false); }}
+        title={isChoosingTable ? 'Select Table' : 'Dine-In or Takeout?'}
       >
-        <div style={{ display: 'flex', gap: '20px', padding: '16px 0' }}>
-          <Button
-            variant="accent"
-            onClick={() => handleCreateOrderAndCheckout('takeaway')}
-            style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
-          >
-            Takeout
-          </Button>
-          <Button
-            variant="accent"
-            onClick={() => handleCreateOrderAndCheckout('dine_in')}
-            style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
-          >
-            Dine-In
-          </Button>
-        </div>
+        {isChoosingTable ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', padding: '16px 0' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(120px, 1fr))', gap: '12px' }}>
+              {tables.map((t) => (
+                <Button
+                  key={t.id}
+                  variant="neutral"
+                  disabled={t.status !== 'free'}
+                  onClick={() => handleCreateOrderAndCheckout('dine_in', t.id)}
+                  style={{ height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '2px' }}
+                >
+                  <span>{t.label}</span>
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'capitalize' }}>
+                    {t.status === 'free' ? `${t.seats} seats` : t.status}
+                  </span>
+                </Button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: '20px' }}>
+              <Button
+                variant="neutral"
+                onClick={() => setIsChoosingTable(false)}
+                style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
+              >
+                Back
+              </Button>
+              <Button
+                variant="accent"
+                onClick={() => handleCreateOrderAndCheckout('dine_in', null)}
+                style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
+              >
+                No table
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: '20px', padding: '16px 0' }}>
+            <Button
+              variant="accent"
+              onClick={() => handleCreateOrderAndCheckout('takeaway')}
+              style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
+            >
+              Takeout
+            </Button>
+            <Button
+              variant="accent"
+              onClick={handleChooseDineIn}
+              style={{ flex: 1, height: '72px', fontSize: '18px', fontWeight: 700, borderRadius: '16px' }}
+            >
+              Dine-In
+            </Button>
+          </div>
+        )}
       </Modal>
 
       {/* 5. Shift History Modal */}
@@ -895,7 +1376,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 16px', backgroundColor: 'var(--bg-base)', borderRadius: '12px', fontWeight: 700, fontSize: '15px' }}>
             <span>Total Sales This Shift:</span>
             <span style={{ color: 'var(--accent-primary)', fontWeight: 800 }}>
-              ${(historyOrders.reduce((sum, o) => sum + o.total_minor, 0) / 100).toFixed(2)}
+              ${(historyOrders.filter((o) => o.status === 'COMPLETED').reduce((sum, o) => sum + o.total_minor, 0) / 100).toFixed(2)}
             </span>
           </div>
 
@@ -915,13 +1396,58 @@ export default function App() {
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
                     <span style={{ fontWeight: 800, color: 'var(--text-primary)' }}>${(order.total_minor / 100).toFixed(2)}</span>
                     <span style={{ fontSize: '11px', color: 'var(--accent-primary)', fontWeight: 600, textTransform: 'uppercase' }}>
-                      {order.payments.map((p: any) => p.method).join(', ')}
+                      {(order.payments || []).filter((p: any) => !p.original_payment_id).map((p: any) => p.method).join(', ')}
                     </span>
+                    {order.status === 'COMPLETED' && (
+                      <Button variant="destructive" onClick={() => openApproval({ kind: 'refund', orderId: order.id })} style={{ padding: '6px 12px', borderRadius: '8px', fontSize: '12px' }}>
+                        Refund
+                      </Button>
+                    )}
+                    {order.status === 'REFUNDED' && (
+                      <Badge type="warning" label="Refunded" style={{ fontSize: '11px', padding: '3px 8px' }} />
+                    )}
                   </div>
                 </div>
               ))
             )}
           </div>
+        </div>
+      </Modal>
+
+      {/* 6. Manager Approval Modal (void / refund) */}
+      <Modal
+        isOpen={!!approvalAction}
+        onClose={closeApproval}
+        title={approvalAction?.kind === 'refund' ? 'Refund Order - Manager Approval' : 'Void Order - Manager Approval'}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', padding: '8px 0' }}>
+          <Input
+            label="Reason"
+            value={approvalReason}
+            onChange={(e) => setApprovalReason(e.target.value)}
+          />
+          <div style={{ fontWeight: 600, textAlign: 'center', color: 'var(--text-primary)' }}>Manager PIN</div>
+          <div style={{ display: 'flex', gap: '16px', justifyContent: 'center', margin: '0', height: '24px', alignItems: 'center' }}>
+            {Array.from({ length: Math.max(4, approvalPin.length) }, (_, idx) => (
+              <div
+                key={idx}
+                style={{
+                  width: '16px',
+                  height: '16px',
+                  borderRadius: '50%',
+                  backgroundColor: approvalPin.length > idx ? 'var(--accent-primary)' : 'var(--shadow-dark-strong)',
+                  boxShadow: approvalPin.length > idx ? '0 0 10px var(--accent-primary)' : 'none',
+                  transition: 'all 0.15s ease'
+                }}
+              />
+            ))}
+          </div>
+          <Keypad
+            onKeyPress={(char) => setApprovalPin((prev) => (prev.length < 6 ? prev + char : prev))}
+            onClear={() => setApprovalPin('')}
+            onBackspace={() => setApprovalPin((prev) => prev.slice(0, -1))}
+            onSubmit={handleSubmitApproval}
+          />
         </div>
       </Modal>
     </div>

@@ -1,289 +1,181 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../shared/db';
-import { authenticate, requirePermission, requireManagerApproval, AuthenticatedRequest } from '../../shared/auth';
+import {
+  authenticate,
+  requirePermission,
+  requireStaff,
+  assertBranchAccess,
+  resolveBranchId,
+  AuthenticatedRequest,
+} from '../../shared/auth';
 import { writeAuditLog } from '../../shared/audit-logger';
 import { eventBus } from '../../shared/event-bus';
+import {
+  sendError,
+  bad,
+  notFound,
+  conflict,
+  requireString,
+  requireNumber,
+  requireEnum,
+  clampLimit,
+  optionalString,
+} from '../../shared/http';
+import {
+  getIngredientStock,
+  getStockMap,
+  deductStockForOrderItem,
+  publishAlerts,
+  stockAlertsFor,
+} from './stock.service';
 
 export const inventoryRouter = Router();
 
-// Helper to calculate current stock for an ingredient
-export async function getIngredientStock(ingredientId: string): Promise<number> {
-  const agg = await prisma.stockMovement.aggregate({
-    _sum: { delta_qty: true },
-    where: { ingredient_id: ingredientId },
-  });
-  return agg._sum.delta_qty ?? 0;
+export { getIngredientStock };
+
+// Kept for in-process consumers (and tests) that publish the event directly.
+// The HTTP status route already deducts inside its transaction; the marker row
+// in deductStockForOrderItem makes this a no-op when that already happened.
+eventBus.subscribe('order.item.status_changed', async (payload: any) => {
+  if (payload?.status !== 'in_progress') return;
+  try {
+    const alerts = await prisma.$transaction((tx) =>
+      deductStockForOrderItem(tx, {
+        orderItemId: payload.itemId,
+        branchId: payload.branchId,
+        menuItemId: payload.menuItemId,
+        quantity: payload.quantity,
+        recipeVersion: payload.recipeVersionSnapshot,
+        modifiersSnapshot: payload.modifiersSnapshot ?? '[]',
+        actorId: payload.staffId,
+      }),
+    );
+    publishAlerts(alerts);
+  } catch (err) {
+    console.error(`[Inventory] Failed stock deduction for item ${payload?.itemId}:`, err);
+  }
+});
+
+async function loadIngredientForStaff(req: AuthenticatedRequest, id: string) {
+  const ingredient = await prisma.ingredient.findUnique({ where: { id } });
+  if (!ingredient) throw notFound('INGREDIENT_NOT_FOUND', 'Ingredient not found at this branch.');
+  await assertBranchAccess(req.staff!, ingredient.branch_id);
+  return ingredient;
 }
 
-// Subscribe to KDS order item status changes to deduct stock when prep starts
-eventBus.subscribe('order.item.status_changed', async (payload: {
-  orderId: string;
-  branchId: string;
-  itemId: string;
-  menuItemId: string;
-  quantity: number;
-  recipeVersionSnapshot: number;
-  modifiersSnapshot: string;
-  status: string;
-  staffId: string;
-}) => {
-  // We only deduct inventory when the item enters 'in_progress' (IN_PREPARATION)
-  if (payload.status !== 'in_progress') return;
-
-  console.log(`[Inventory] Processing stock deduction for OrderItem ${payload.itemId} (${payload.quantity}x menu item ${payload.menuItemId})`);
-
+// 1. List Ingredients and Stocks
+inventoryRouter.get('/ingredients', authenticate, requireStaff, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    // Check if we have already deducted for this order item to ensure idempotency
-    const existingDeductions = await prisma.stockMovement.findFirst({
-      where: {
-        reference_id: payload.itemId,
-        reason: 'sale',
-      },
-    });
-
-    if (existingDeductions) {
-      console.log(`[Inventory] Stock already deducted for OrderItem ${payload.itemId}. Skipping.`);
-      return;
-    }
-
-    // Resolve recipe BOM
-    const recipeLines = await prisma.recipe.findMany({
-      where: {
-        menu_item_id: payload.menuItemId,
-        version: payload.recipeVersionSnapshot,
-      },
-      include: { ingredient: true },
-    });
-
-    let modifiers: any[] = [];
-    try {
-      modifiers = JSON.parse(payload.modifiersSnapshot);
-    } catch {}
-
-    const hasAlternativeMilk = modifiers.some(m => m.name.includes('Milk') && !m.name.includes('Whole'));
-    const isOatMilkSelected = modifiers.some(m => m.name.includes('Oat Milk'));
-    const isAlmondMilkSelected = modifiers.some(m => m.name.includes('Almond Milk'));
-
-    // Deduct stock per ingredient in recipe
-    for (const line of recipeLines) {
-      let targetIngredient = line.ingredient;
-      if (line.ingredient.branch_id !== payload.branchId) {
-        const branchMatch = await prisma.ingredient.findFirst({
-          where: {
-            name: line.ingredient.name,
-            branch_id: payload.branchId,
-          },
-        });
-        if (branchMatch) {
-          targetIngredient = branchMatch;
-        }
-      }
-
-      let finalQty = line.qty;
-
-      // Domain logic override: if customer chose Oat/Almond Milk, replace Whole Milk deduction
-      if (targetIngredient.name === 'Whole Milk' && hasAlternativeMilk) {
-        // Skip whole milk deduction
-        continue;
-      }
-
-      // Calculate absolute stock deduction quantity
-      const totalDeduction = finalQty * payload.quantity;
-
-      // Append ledger StockMovement entry (negative delta)
-      const movement = await prisma.stockMovement.create({
-        data: {
-          branch_id: payload.branchId,
-          ingredient_id: targetIngredient.id,
-          delta_qty: -totalDeduction,
-          reason: 'sale',
-          reference_id: payload.itemId,
-          created_by: payload.staffId,
-        },
-      });
-
-      // Recalculate current stock to check alerts
-      const currentStock = await getIngredientStock(targetIngredient.id);
-
-      // Low Stock Alert
-      if (currentStock < targetIngredient.reorder_point) {
-        eventBus.publish('inventory.low_stock', {
-          branchId: payload.branchId,
-          ingredientId: targetIngredient.id,
-          name: targetIngredient.name,
-          currentStock,
-          reorderPoint: targetIngredient.reorder_point,
-        });
-      }
-
-      // Negative Stock Oversell Risk Alert
-      if (currentStock < 0) {
-        eventBus.publish('inventory.oversell_risk', {
-          branchId: payload.branchId,
-          ingredientId: targetIngredient.id,
-          name: targetIngredient.name,
-          currentStock,
-        });
-      }
-    }
-
-    // If alternative milk was chosen, deduct the alternative milk ingredient directly
-    if (hasAlternativeMilk) {
-      let altMilkName = isOatMilkSelected ? 'Oat Milk' : 'Almond Milk';
-      const altMilkIng = await prisma.ingredient.findFirst({
-        where: { name: altMilkName, branch_id: payload.branchId },
-      });
-
-      if (altMilkIng) {
-        // Deduct 200ml per latte/cappuccino
-        const milkDeduction = 200 * payload.quantity;
-        await prisma.stockMovement.create({
-          data: {
-            branch_id: payload.branchId,
-            ingredient_id: altMilkIng.id,
-            delta_qty: -milkDeduction,
-            reason: 'sale',
-            reference_id: payload.itemId,
-            created_by: payload.staffId,
-          },
-        });
-
-        const currentStock = await getIngredientStock(altMilkIng.id);
-        if (currentStock < altMilkIng.reorder_point) {
-          eventBus.publish('inventory.low_stock', {
-            branchId: payload.branchId,
-            ingredientId: altMilkIng.id,
-            name: altMilkIng.name,
-            currentStock,
-            reorderPoint: altMilkIng.reorder_point,
-          });
-        }
-      }
-    }
+    const branchId = await resolveBranchId(req.staff!, req.query.branchId);
+    const ingredients = await prisma.ingredient.findMany({ where: { branch_id: branchId }, orderBy: { name: 'asc' } });
+    const stock = await getStockMap(ingredients.map((i) => i.id));
+    res.json({ ingredients: ingredients.map((ing) => ({ ...ing, current_stock_qty: stock.get(ing.id) ?? 0 })) });
   } catch (err) {
-    console.error(`[Inventory] Failed stock deduction for item ${payload.itemId}:`, err);
+    sendError(res, err, 'Failed to list ingredients.');
   }
 });
 
-// 1. List Ingredients and Stocks (Deductions derived on read)
-inventoryRouter.get('/ingredients', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  let branchId = req.staff!.branch_id;
-  if (req.staff!.role === 'admin' && req.query.branchId) {
-    branchId = req.query.branchId as string;
-  }
-
-  try {
-    const ingredients = await prisma.ingredient.findMany({
-      where: { branch_id: branchId },
-    });
-
-    const result = [];
-    for (const ing of ingredients) {
-      const stock = await getIngredientStock(ing.id);
-      result.push({
-        ...ing,
-        current_stock_qty: stock,
-      });
-    }
-
-    res.json({ ingredients: result });
-  } catch (err) {
-    console.error('List ingredients error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to list ingredients.' },
-    });
-  }
-});
-
-// 2. Adjust Stock manually (e.g. receiving, spoilage waste, audit count check)
-inventoryRouter.post('/adjust', authenticate, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+// 2. Adjust Stock manually (receiving, spoilage waste, audit count check)
+inventoryRouter.post('/adjust', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
   const staff = req.staff!;
-  const { ingredient_id, delta_qty, reason, reference_id } = req.body;
-
-  if (!ingredient_id || delta_qty === undefined || !reason) {
-    return res.status(400).json({
-      error: { code: 'BAD_REQUEST', message: 'ingredient_id, delta_qty, and reason are required.' },
-    });
-  }
-
-  const validReasons = ['waste', 'transfer_in', 'transfer_out', 'adjustment', 'receiving'];
-  if (!validReasons.includes(reason)) {
-    return res.status(400).json({
-      error: { code: 'INVALID_REASON', message: `Reason must be one of: ${validReasons.join(', ')}` },
-    });
-  }
-
   try {
-    const ingredient = await prisma.ingredient.findUnique({
-      where: { id: ingredient_id },
-    });
+    const ingredient_id = requireString(req.body.ingredient_id, 'ingredient_id');
+    const reason = requireEnum(req.body.reason, 'reason', ['waste', 'transfer_in', 'transfer_out', 'adjustment', 'receiving'] as const);
+    const parsedQty = requireNumber(req.body.delta_qty, 'delta_qty', { min: -1_000_000, max: 1_000_000 });
+    if (parsedQty === 0) throw bad('VALIDATION_ERROR', 'delta_qty must not be zero.');
+    const ingredient = await loadIngredientForStaff(req, ingredient_id);
 
-    if (!ingredient || (staff.role !== 'admin' && ingredient.branch_id !== staff.branch_id)) {
-      return res.status(404).json({
-        error: { code: 'INGREDIENT_NOT_FOUND', message: 'Ingredient not found at this branch.' },
-      });
-    }
-
-    // Enforce correct sign adjustment controls
-    const parsedQty = parseFloat(delta_qty);
     let finalDelta = parsedQty;
-    if (reason === 'waste' || reason === 'transfer_out') {
-      finalDelta = -Math.abs(parsedQty);
-    } else if (reason === 'receiving' || reason === 'transfer_in') {
-      finalDelta = Math.abs(parsedQty);
-    }
+    if (reason === 'waste' || reason === 'transfer_out') finalDelta = -Math.abs(parsedQty);
+    else if (reason === 'receiving' || reason === 'transfer_in') finalDelta = Math.abs(parsedQty);
 
-    // Create stock movement ledger entry
     const movement = await prisma.stockMovement.create({
       data: {
         branch_id: ingredient.branch_id,
         ingredient_id,
         delta_qty: finalDelta,
         reason,
-        reference_id: reference_id || null,
+        reference_id: optionalString(req.body.reference_id, 'reference_id', { max: 100 }) ?? null,
         created_by: staff.id,
       },
     });
 
-    await writeAuditLog({
-      actorId: staff.id,
-      action: `inventory.adjust.${reason}`,
-      entityType: 'Ingredient',
-      entityId: ingredient_id,
-      after: movement,
-    });
+    await writeAuditLog({ actorId: staff.id, action: `inventory.adjust.${reason}`, entityType: 'Ingredient', entityId: ingredient_id, after: movement });
 
-    // Check alerts
     const currentStock = await getIngredientStock(ingredient_id);
-    if (currentStock < ingredient.reorder_point) {
-      eventBus.publish('inventory.low_stock', {
-        branchId: ingredient.branch_id,
-        ingredientId: ingredient_id,
-        name: ingredient.name,
-        currentStock,
-        reorderPoint: ingredient.reorder_point,
-      });
-    }
+    publishAlerts(stockAlertsFor(ingredient, ingredient.branch_id, currentStock));
 
     res.json({ movement, current_stock: currentStock });
   } catch (err) {
-    console.error('Adjust stock error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to adjust stock.' },
+    sendError(res, err, 'Failed to adjust stock.');
+  }
+});
+
+// 2b. Transfer stock between branches (paired transfer_out / transfer_in ledger rows)
+inventoryRouter.post('/transfers', authenticate, requireStaff, requirePermission('inventory:transfer'), async (req: AuthenticatedRequest, res: Response) => {
+  const staff = req.staff!;
+  try {
+    const ingredientId = requireString(req.body.ingredient_id, 'ingredient_id');
+    const toBranchId = requireString(req.body.to_branch_id, 'to_branch_id');
+    const qty = requireNumber(req.body.qty, 'qty', { positive: true, max: 1_000_000 });
+    const source = await loadIngredientForStaff(req, ingredientId);
+
+    if (source.branch_id === toBranchId) throw bad('SAME_BRANCH', 'Choose a different destination branch.');
+    // Managers may send stock out of their own branch to any branch of the company.
+    const dest = await prisma.branch.findUnique({ where: { id: toBranchId } });
+    if (!dest || dest.company_id !== staff.company_id) throw notFound('BRANCH_NOT_FOUND', 'Destination branch not found.');
+
+    const available = await getIngredientStock(source.id);
+    if (available < qty) throw conflict('INSUFFICIENT_STOCK', `Only ${available} ${source.unit} of ${source.name} available.`, { available_qty: available, requested_qty: qty });
+
+    const result = await prisma.$transaction(async (tx) => {
+      let target = await tx.ingredient.findFirst({ where: { branch_id: toBranchId, name: source.name } });
+      if (!target) {
+        target = await tx.ingredient.create({
+          data: {
+            branch_id: toBranchId,
+            name: source.name,
+            unit: source.unit,
+            reorder_point: source.reorder_point,
+            reorder_qty: source.reorder_qty,
+            unit_cost_minor: source.unit_cost_minor,
+          },
+        });
+      }
+      const out = await tx.stockMovement.create({
+        data: { branch_id: source.branch_id, ingredient_id: source.id, delta_qty: -qty, reason: 'transfer_out', reference_id: target.id, created_by: staff.id },
+      });
+      const inn = await tx.stockMovement.create({
+        data: { branch_id: toBranchId, ingredient_id: target.id, delta_qty: qty, reason: 'transfer_in', reference_id: out.id, created_by: staff.id },
+      });
+      await writeAuditLog(
+        { actorId: staff.id, action: 'inventory.transfer', entityType: 'Ingredient', entityId: source.id, after: { out, in: inn } },
+        tx,
+      );
+      return { out, inn, target };
     });
+
+    eventBus.publish('inventory.transfer_completed', {
+      fromBranchId: source.branch_id,
+      toBranchId,
+      ingredientName: source.name,
+      qty,
+    });
+    publishAlerts(stockAlertsFor(source, source.branch_id, available - qty));
+
+    res.json({ transfer_out: result.out, transfer_in: result.inn });
+  } catch (err) {
+    sendError(res, err, 'Failed to transfer stock.');
   }
 });
 
 // 3. List Stock Movements ledger (Paginated)
-inventoryRouter.get('/movements', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  let branchId = req.staff!.branch_id;
-  if (req.staff!.role === 'admin' && req.query.branchId) {
-    branchId = req.query.branchId as string;
-  }
-  const limit = parseInt(req.query.limit as string) || 10;
-  const cursor = req.query.cursor as string;
-
+inventoryRouter.get('/movements', authenticate, requireStaff, async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const branchId = await resolveBranchId(req.staff!, req.query.branchId);
+    const limit = clampLimit(req.query.limit, 10, 100);
+    const cursor = typeof req.query.cursor === 'string' && req.query.cursor ? req.query.cursor : undefined;
+
     const movements = await prisma.stockMovement.findMany({
       where: { branch_id: branchId },
       take: limit,
@@ -293,233 +185,240 @@ inventoryRouter.get('/movements', authenticate, async (req: AuthenticatedRequest
       include: { ingredient: true },
     });
 
-    const nextCursor = movements.length === limit ? movements[movements.length - 1].id : null;
-
-    res.json({
-      movements,
-      next_cursor: nextCursor,
-    });
+    res.json({ movements, next_cursor: movements.length === limit ? movements[movements.length - 1].id : null });
   } catch (err) {
-    console.error('List movements error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to list stock movements.' },
-    });
+    sendError(res, err, 'Failed to list stock movements.');
   }
 });
 
 // 4. Create New Ingredient
-inventoryRouter.post('/ingredients', authenticate, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+inventoryRouter.post('/ingredients', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
   const staff = req.staff!;
-  const { name, unit, reorder_point, reorder_qty } = req.body;
-  let targetBranchId = staff.branch_id;
-  if (staff.role === 'admin' && req.body.branch_id) {
-    targetBranchId = req.body.branch_id;
-  }
-
-  if (!name || !unit || reorder_point === undefined || reorder_qty === undefined) {
-    return res.status(400).json({
-      error: { code: 'BAD_REQUEST', message: 'name, unit, reorder_point, and reorder_qty are required.' },
-    });
-  }
-
   try {
-    const existing = await prisma.ingredient.findFirst({
-      where: {
-        name,
-        branch_id: targetBranchId,
-      },
-    });
+    const targetBranchId = await resolveBranchId(staff, req.body.branch_id);
+    const name = requireString(req.body.name, 'name', { max: 100 });
+    const unit = requireString(req.body.unit, 'unit', { max: 20 });
+    const reorder_point = requireNumber(req.body.reorder_point, 'reorder_point', { min: 0 });
+    const reorder_qty = requireNumber(req.body.reorder_qty, 'reorder_qty', { min: 0 });
+    const unit_cost_minor = req.body.unit_cost_minor === undefined || req.body.unit_cost_minor === '' ? 0 : requireNumber(req.body.unit_cost_minor, 'unit_cost_minor', { min: 0 });
 
+    const existing = await prisma.ingredient.findFirst({ where: { name, branch_id: targetBranchId } });
     if (existing) {
-      return res.status(400).json({
-        error: { code: 'INGREDIENT_EXISTS', message: 'An ingredient with this name already exists at this branch.' },
-      });
+      return res.status(400).json({ error: { code: 'INGREDIENT_EXISTS', message: 'An ingredient with this name already exists at this branch.' } });
     }
 
     const ingredient = await prisma.ingredient.create({
-      data: {
-        branch_id: targetBranchId,
-        name,
-        unit,
-        reorder_point: parseFloat(reorder_point),
-        reorder_qty: parseFloat(reorder_qty),
-      },
+      data: { branch_id: targetBranchId, name, unit, reorder_point, reorder_qty, unit_cost_minor },
     });
 
-    await writeAuditLog({
-      actorId: staff.id,
-      action: 'inventory.ingredient.create',
-      entityType: 'Ingredient',
-      entityId: ingredient.id,
-      after: ingredient,
-    });
-
+    await writeAuditLog({ actorId: staff.id, action: 'inventory.ingredient.create', entityType: 'Ingredient', entityId: ingredient.id, after: ingredient });
     res.json({ ingredient });
   } catch (err) {
-    console.error('Create ingredient error:', err);
-    res.status(500).json({
-      error: { code: 'INTERNAL_ERROR', message: 'Failed to create ingredient.' },
-    });
+    sendError(res, err, 'Failed to create ingredient.');
+  }
+});
+
+// 4b. Update ingredient settings (reorder levels, standard unit cost)
+inventoryRouter.put('/ingredients/:id', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const ingredient = await loadIngredientForStaff(req, req.params.id);
+    const data: any = {};
+    if (req.body.reorder_point !== undefined) data.reorder_point = requireNumber(req.body.reorder_point, 'reorder_point', { min: 0 });
+    if (req.body.reorder_qty !== undefined) data.reorder_qty = requireNumber(req.body.reorder_qty, 'reorder_qty', { min: 0 });
+    if (req.body.unit_cost_minor !== undefined) data.unit_cost_minor = requireNumber(req.body.unit_cost_minor, 'unit_cost_minor', { min: 0 });
+    const updated = await prisma.ingredient.update({ where: { id: ingredient.id }, data });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'inventory.ingredient.update', entityType: 'Ingredient', entityId: ingredient.id, before: ingredient, after: updated });
+    res.json({ ingredient: updated });
+  } catch (err) {
+    sendError(res, err, 'Failed to update ingredient.');
   }
 });
 
 // 5. Supplier - List suppliers
-inventoryRouter.get('/suppliers', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  let branchId = req.query.branchId as string;
-  if (!branchId && req.staff) {
-    branchId = req.staff.branch_id;
-  }
+inventoryRouter.get('/suppliers', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const suppliers = await prisma.supplier.findMany({
-      where: branchId ? { branch_id: branchId } : {},
-      orderBy: { name: 'asc' },
-    });
+    const branchId = await resolveBranchId(req.staff!, req.query.branchId);
+    const suppliers = await prisma.supplier.findMany({ where: { branch_id: branchId }, orderBy: { name: 'asc' } });
     res.json({ suppliers });
   } catch (err) {
-    console.error('List suppliers error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list suppliers.' } });
+    sendError(res, err, 'Failed to list suppliers.');
   }
 });
 
 // 6. Supplier - Create supplier
-inventoryRouter.post('/suppliers', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const { name, contact_info, branch_id } = req.body;
-  const targetBranchId = branch_id || req.staff!.branch_id;
-  if (!name) {
-    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'name is required.' } });
-  }
+inventoryRouter.post('/suppliers', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const supplier = await prisma.supplier.create({
-      data: {
-        name,
-        contact_info: contact_info || '',
-        branch_id: targetBranchId,
-      },
-    });
+    const targetBranchId = await resolveBranchId(req.staff!, req.body.branch_id);
+    const name = requireString(req.body.name, 'name', { max: 120 });
+    const contact_info = optionalString(req.body.contact_info, 'contact_info', { max: 300 }) ?? '';
+    const supplier = await prisma.supplier.create({ data: { name, contact_info, branch_id: targetBranchId } });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'supplier.create', entityType: 'Supplier', entityId: supplier.id, after: supplier });
     res.json({ supplier });
   } catch (err) {
-    console.error('Create supplier error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create supplier.' } });
+    sendError(res, err, 'Failed to create supplier.');
+  }
+});
+
+async function loadSupplierForStaff(req: AuthenticatedRequest, id: string) {
+  const supplier = await prisma.supplier.findUnique({ where: { id } });
+  if (!supplier) throw notFound('SUPPLIER_NOT_FOUND', 'Supplier not found.');
+  await assertBranchAccess(req.staff!, supplier.branch_id);
+  return supplier;
+}
+
+// 6b. Supplier - Update
+inventoryRouter.put('/suppliers/:id', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const supplier = await loadSupplierForStaff(req, req.params.id);
+    const data: any = {};
+    if (req.body.name !== undefined) data.name = requireString(req.body.name, 'name', { max: 120 });
+    if (req.body.contact_info !== undefined) data.contact_info = optionalString(req.body.contact_info, 'contact_info', { max: 300 }) ?? '';
+    const updated = await prisma.supplier.update({ where: { id: supplier.id }, data });
+    res.json({ supplier: updated });
+  } catch (err) {
+    sendError(res, err, 'Failed to update supplier.');
+  }
+});
+
+// 6c. Supplier - Delete (only when no purchase orders reference it)
+inventoryRouter.delete('/suppliers/:id', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const supplier = await loadSupplierForStaff(req, req.params.id);
+    const poCount = await prisma.purchaseOrder.count({ where: { supplier_id: supplier.id } });
+    if (poCount > 0) throw conflict('SUPPLIER_IN_USE', 'Supplier has purchase orders and cannot be deleted.');
+    await prisma.supplier.delete({ where: { id: supplier.id } });
+    res.json({ success: true });
+  } catch (err) {
+    sendError(res, err, 'Failed to delete supplier.');
   }
 });
 
 // 7. Purchase Order - List purchase orders
-inventoryRouter.get('/purchase-orders', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  let branchId = req.query.branchId as string;
-  if (!branchId && req.staff) {
-    branchId = req.staff.branch_id;
-  }
+inventoryRouter.get('/purchase-orders', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const branchId = await resolveBranchId(req.staff!, req.query.branchId);
     const pos = await prisma.purchaseOrder.findMany({
-      where: branchId ? { branch_id: branchId } : {},
-      include: {
-        supplier: true,
-        lines: {
-          include: {
-            ingredient: true,
-          },
-        },
-      },
+      where: { branch_id: branchId },
+      include: { supplier: true, lines: { include: { ingredient: true } } },
       orderBy: { id: 'desc' },
     });
     res.json({ purchase_orders: pos });
   } catch (err) {
-    console.error('List PO error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list purchase orders.' } });
+    sendError(res, err, 'Failed to list purchase orders.');
   }
 });
 
 // 8. Purchase Order - Create draft PO
-inventoryRouter.post('/purchase-orders', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const { supplier_id, branch_id, lines } = req.body;
-  const targetBranchId = branch_id || req.staff!.branch_id;
-  if (!supplier_id || !lines || !Array.isArray(lines)) {
-    return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'supplier_id and lines array are required.' } });
-  }
+inventoryRouter.post('/purchase-orders', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const po = await prisma.purchaseOrder.create({
-      data: {
-        branch_id: targetBranchId,
-        supplier_id,
-        status: 'draft',
-        lines: {
-          create: lines.map(line => ({
-            ingredient_id: line.ingredient_id,
-            qty_ordered: parseFloat(line.qty_ordered),
-            qty_received: 0,
-            unit_cost_minor: parseInt(line.unit_cost_minor),
-          })),
-        },
-      },
-      include: {
-        lines: true,
-      },
-    });
-    res.json({ purchase_order: po });
-  } catch (err) {
-    console.error('Create PO error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create purchase order.' } });
-  }
-});
+    const targetBranchId = await resolveBranchId(req.staff!, req.body.branch_id);
+    const supplier = await loadSupplierForStaff(req, requireString(req.body.supplier_id, 'supplier_id'));
+    if (supplier.branch_id !== targetBranchId) throw bad('VALIDATION_ERROR', 'Supplier belongs to a different branch.');
+    const lines = req.body.lines;
+    if (!Array.isArray(lines) || lines.length === 0 || lines.length > 100) throw bad('VALIDATION_ERROR', 'lines must be a non-empty array.');
 
-// 9. Purchase Order - Submit PO
-inventoryRouter.post('/purchase-orders/:id/submit', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const po = await prisma.purchaseOrder.update({
-      where: { id: req.params.id },
-      data: { status: 'ordered' },
-    });
-    res.json({ purchase_order: po });
-  } catch (err) {
-    console.error('Submit PO error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to submit purchase order.' } });
-  }
-});
-
-// 10. Purchase Order - Receive PO and add stock movements
-inventoryRouter.post('/purchase-orders/:id/receive', authenticate, async (req: AuthenticatedRequest, res: Response) => {
-  const poId = req.params.id;
-  try {
-    const po = await prisma.purchaseOrder.findUnique({
-      where: { id: poId },
-      include: { lines: true },
-    });
-
-    if (!po || po.status !== 'ordered') {
-      return res.status(400).json({
-        error: { code: 'INVALID_STATUS', message: 'Purchase order is not in ordered state.' },
+    const parsedLines = [];
+    for (const line of lines) {
+      const ingredient = await prisma.ingredient.findUnique({ where: { id: String(line?.ingredient_id ?? '') } });
+      if (!ingredient || ingredient.branch_id !== targetBranchId) throw bad('VALIDATION_ERROR', 'Each line needs an ingredient from this branch.');
+      parsedLines.push({
+        ingredient_id: ingredient.id,
+        qty_ordered: requireNumber(line.qty_ordered, 'qty_ordered', { positive: true, max: 1_000_000 }),
+        qty_received: 0,
+        unit_cost_minor: Math.round(requireNumber(line.unit_cost_minor, 'unit_cost_minor', { min: 0, max: 100_000_000 })),
       });
     }
 
+    const expectedAt = req.body.expected_at ? new Date(req.body.expected_at) : null;
+    if (expectedAt && isNaN(expectedAt.getTime())) throw bad('VALIDATION_ERROR', 'expected_at must be a date.');
+
+    const po = await prisma.purchaseOrder.create({
+      data: { branch_id: targetBranchId, supplier_id: supplier.id, status: 'draft', expected_at: expectedAt, lines: { create: parsedLines } },
+      include: { lines: true },
+    });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'purchase_order.create', entityType: 'PurchaseOrder', entityId: po.id, after: po });
+    res.json({ purchase_order: po });
+  } catch (err) {
+    sendError(res, err, 'Failed to create purchase order.');
+  }
+});
+
+async function loadPoForStaff(req: AuthenticatedRequest, id: string) {
+  const po = await prisma.purchaseOrder.findUnique({ where: { id }, include: { lines: true } });
+  if (!po) throw notFound('PO_NOT_FOUND', 'Purchase order not found.');
+  await assertBranchAccess(req.staff!, po.branch_id);
+  return po;
+}
+
+// 9. Purchase Order - Submit PO
+inventoryRouter.post('/purchase-orders/:id/submit', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const po = await loadPoForStaff(req, req.params.id);
+    if (po.status !== 'draft') throw bad('INVALID_STATUS', 'Only draft purchase orders can be submitted.');
+    const updated = await prisma.purchaseOrder.update({ where: { id: po.id }, data: { status: 'ordered' } });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'purchase_order.submit', entityType: 'PurchaseOrder', entityId: po.id });
+    res.json({ purchase_order: updated });
+  } catch (err) {
+    sendError(res, err, 'Failed to submit purchase order.');
+  }
+});
+
+// 9b. Purchase Order - Cancel (draft or ordered, nothing received yet)
+inventoryRouter.post('/purchase-orders/:id/cancel', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const po = await loadPoForStaff(req, req.params.id);
+    if (!['draft', 'ordered'].includes(po.status)) throw bad('INVALID_STATUS', 'Only draft or ordered purchase orders can be cancelled.');
+    const updated = await prisma.purchaseOrder.update({ where: { id: po.id }, data: { status: 'cancelled' } });
+    await writeAuditLog({ actorId: req.staff!.id, action: 'purchase_order.cancel', entityType: 'PurchaseOrder', entityId: po.id });
+    res.json({ purchase_order: updated });
+  } catch (err) {
+    sendError(res, err, 'Failed to cancel purchase order.');
+  }
+});
+
+// 10. Purchase Order - Receive PO (full, or partial with body.lines = [{ line_id, qty_received }])
+inventoryRouter.post('/purchase-orders/:id/receive', authenticate, requireStaff, requirePermission('inventory:adjust'), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const po = await loadPoForStaff(req, req.params.id);
+    if (!['ordered', 'partially_received'].includes(po.status)) {
+      return res.status(400).json({ error: { code: 'INVALID_STATUS', message: 'Purchase order is not in ordered state.' } });
+    }
+
+    // Quantities received in this delivery, per line. Default: everything still outstanding.
+    const requested = new Map<string, number>();
+    if (Array.isArray(req.body?.lines)) {
+      for (const l of req.body.lines) {
+        requested.set(String(l?.line_id), requireNumber(l?.qty_received, 'qty_received', { min: 0, max: 1_000_000 }));
+      }
+    }
+
+    if (requested.size > 0 && ![...requested.values()].some((q) => q > 0)) {
+      throw bad('VALIDATION_ERROR', 'Enter a quantity greater than zero for at least one line.');
+    }
+
     const updatedPo = await prisma.$transaction(async (tx) => {
-      const updated = await tx.purchaseOrder.update({
-        where: { id: poId },
-        data: { status: 'received' },
-      });
-
+      let allComplete = true;
       for (const line of po.lines) {
-        await tx.purchaseOrderLine.update({
-          where: { id: line.id },
-          data: { qty_received: line.qty_ordered },
-        });
+        const outstanding = Math.max(0, line.qty_ordered - line.qty_received);
+        const receiveNow = requested.size > 0 ? Math.min(requested.get(line.id) ?? 0, outstanding) : outstanding;
+        if (line.qty_received + receiveNow < line.qty_ordered) allComplete = false;
+        if (receiveNow <= 0) continue;
 
+        await tx.purchaseOrderLine.update({ where: { id: line.id }, data: { qty_received: line.qty_received + receiveNow } });
         await tx.stockMovement.create({
-          data: {
-            branch_id: po.branch_id,
-            ingredient_id: line.ingredient_id,
-            delta_qty: line.qty_ordered,
-            reason: 'receiving',
-            reference_id: line.id,
-            created_by: req.staff!.id,
-          },
+          data: { branch_id: po.branch_id, ingredient_id: line.ingredient_id, delta_qty: receiveNow, reason: 'receiving', reference_id: line.id, created_by: req.staff!.id },
         });
       }
-      return updated;
+      return tx.purchaseOrder.update({
+        where: { id: po.id },
+        data: { status: allComplete ? 'received' : 'partially_received' },
+        include: { lines: true },
+      });
     });
 
+    await writeAuditLog({ actorId: req.staff!.id, action: 'purchase_order.receive', entityType: 'PurchaseOrder', entityId: po.id, after: updatedPo });
     res.json({ purchase_order: updatedPo });
   } catch (err) {
-    console.error('Receive PO error:', err);
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to receive purchase order.' } });
+    sendError(res, err, 'Failed to receive purchase order.');
   }
 });

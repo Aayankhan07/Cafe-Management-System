@@ -1,7 +1,11 @@
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
+import { secretLookup, hashContact } from '../src/shared/security';
+import { DEFAULT_ROLE_PERMISSIONS } from '../src/shared/auth';
 
 const prisma = new PrismaClient();
+
+const DEMO_CUSTOMER_PHONE = '555-0100';
 
 async function main() {
   console.log('🌱 Starting database seeding...');
@@ -179,13 +183,13 @@ async function main() {
   console.log('👤 Created Uptown Staff accounts (Uptown Cashier [1111], Uptown Manager [2222])');
 
   // Seed default Role permissions
-  await prisma.role.createMany({
-    data: [
-      { name: 'cashier', permissions: JSON.stringify(['order:create', 'order:read', 'payment:capture']) },
-      { name: 'manager', permissions: JSON.stringify(['order:create', 'order:read', 'order:void', 'payment:capture', 'payment:refund', 'inventory:adjust', 'reporting:view_financial']) },
-      { name: 'admin', permissions: JSON.stringify(['order:create', 'order:read', 'order:void', 'payment:capture', 'payment:refund', 'inventory:adjust', 'reporting:view_financial', 'menu:edit', 'staff:manage']) },
-    ],
-  });
+  for (const [name, permissions] of Object.entries(DEFAULT_ROLE_PERMISSIONS)) {
+    await prisma.role.upsert({
+      where: { name },
+      create: { name, permissions: JSON.stringify(permissions) },
+      update: { permissions: JSON.stringify(permissions) },
+    });
+  }
 
   // 6. Create Menu Categories
   const catEspresso = await prisma.menuCategory.create({
@@ -465,7 +469,7 @@ async function main() {
     data: {
       company_id: company.id,
       name: 'John Doe',
-      contact_hashed: 'john_doe_contact_hash',
+      contact_hashed: hashContact(DEMO_CUSTOMER_PHONE),
       allergens_notes: 'Nut allergy',
     },
   });
@@ -599,6 +603,38 @@ async function main() {
   });
   console.log('📈 Seeded Historical Sales & Deductions');
 
+  // PIN lookups (fast, unique PIN login)
+  const pinsByName: Record<string, string> = {
+    'Alice Cashier': '1234',
+    'Bob Manager': '5678',
+    'Charlie Admin': '9999',
+    'Uptown Cashier': '1111',
+    'Uptown Manager': '2222',
+  };
+  for (const [name, pin] of Object.entries(pinsByName)) {
+    await prisma.staff.updateMany({ where: { name }, data: { pin_lookup: secretLookup(pin) } });
+  }
+
+  // KDS device key (dev). The KDS app sends it in the x-device-key header.
+  const kdsDeviceKey = process.env.SEED_KDS_DEVICE_KEY || 'dev-kds-device-key';
+  await prisma.terminal.update({ where: { id: 'kds-kitchen-01' }, data: { device_key_lookup: secretLookup(`device:${kdsDeviceKey}`) } });
+
+  // Standard ingredient costs (minor units per stock unit), editable in the dashboard.
+  const unitCosts: Record<string, number> = {
+    'Espresso Roast Beans': 2,
+    'Drip Coffee Beans': 2,
+    'Whole Milk': 0.2,
+    'Oat Milk': 0.2,
+    'Uji Matcha Powder': 10,
+    'Frozen Chocolate Croissants': 100,
+    'Frozen Blueberry Muffins': 80,
+    'Turkey Breast Slices': 50,
+    'Panini Bread Loaves': 60,
+  };
+  for (const [name, unit_cost_minor] of Object.entries(unitCosts)) {
+    await prisma.ingredient.updateMany({ where: { name }, data: { unit_cost_minor } });
+  }
+
   console.log('\n======================================================');
   console.log('🎉 Seeding successfully completed!');
   console.log(`🔑 Admin Dashboard Account:`);
@@ -607,6 +643,8 @@ async function main() {
   console.log(`\n🔑 Manager Dashboard Account:`);
   console.log(`📧 Email:    ${managerEmail}`);
   console.log(`🔒 Password: ${managerPassword}`);
+  console.log(`\nKDS device key: ${kdsDeviceKey}`);
+  console.log(`Demo loyalty customer phone: ${DEMO_CUSTOMER_PHONE}`);
   console.log('======================================================\n');
 }
 
